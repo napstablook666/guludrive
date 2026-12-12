@@ -53,6 +53,9 @@ jobs:
           jq --arg root "$GITHUB_WORKSPACE" '.root = $root' rust/i18n-rs/rust-anything.json > rust/i18n-rs/rust-anything.json.tmp
           mv rust/i18n-rs/rust-anything.json.tmp rust/i18n-rs/rust-anything.json
 
+      - name: Record current Go behavior
+        run: rust-anything record rust/i18n-rs --inputs rust/i18n-rs/inputs.jsonl
+
       - name: Gate Rust port
         run: rust-anything gate rust/i18n-rs
 
