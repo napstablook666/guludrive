@@ -1,0 +1,58 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "D:\\AI\\guludrive",
+  "unit": "ui/i18n/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "i18n-rs",
+  "exports": [
+    {
+      "name": "Parse",
+      "file": "ui/i18n/i18n.go",
+      "line": 22,
+      "params": [
+        {
+          "name": "s",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(Locale)",
+      "prototype": "func Parse(s string) Locale"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "T",
+      "file": "ui/i18n/i18n.go",
+      "line": 50,
+      "reason": "is variadic"
+    },
+    {
+      "name": "Err",
+      "file": "ui/i18n/i18n.go",
+      "line": 83,
+      "reason": "is variadic"
+    },
+    {
+      "name": "ErrorText",
+      "file": "ui/i18n/i18n.go",
+      "line": 94,
+      "reason": "takes an `error` value"
+    },
+    {
+      "name": "Modified",
+      "file": "ui/i18n/i18n.go",
+      "line": 119,
+      "reason": "uses `time.Time` from another package"
+    }
+  ]
+}

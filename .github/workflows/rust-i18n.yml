@@ -1,0 +1,60 @@
+name: Rust i18n port
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'rust/i18n-rs/**'
+      - 'ui/i18n/**'
+      - '.github/workflows/rust-i18n.yml'
+  pull_request:
+    paths:
+      - 'rust/i18n-rs/**'
+      - 'ui/i18n/**'
+      - '.github/workflows/rust-i18n.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-i18n-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: '1'
+  GOTOOLCHAIN: go1.27.3
+  GOWORK: 'off'
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: ui/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Test original Go package
+        working-directory: ui
+        run: go test ./i18n
+
+      - name: Install rust-anything
+        run: cargo install rust-anything --version 3.4.0 --locked
+
+      - name: Point the bridge config at this checkout
+        run: |
+          jq --arg root "$GITHUB_WORKSPACE" '.root = $root' rust/i18n-rs/rust-anything.json > rust/i18n-rs/rust-anything.json.tmp
+          mv rust/i18n-rs/rust-anything.json.tmp rust/i18n-rs/rust-anything.json
+
+      - name: Gate Rust port
+        run: rust-anything gate rust/i18n-rs
+
+      - name: Benchmark bridge
+        run: rust-anything bench rust/i18n-rs
