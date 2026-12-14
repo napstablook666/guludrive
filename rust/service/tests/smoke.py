@@ -396,10 +396,7 @@ def exercise_dav_mount(base, root, preserve_data, dav_headers):
     try:
         result = subprocess.run(
             [
-                "sudo",
-                "mount",
-                "-t",
-                "davfs",
+                "sudo", "-n", "mount.davfs", "-v",
                 "-o",
                 f"secrets={secrets},use_locks=0,uid={os.getuid()},gid={os.getgid()},file_mode=0600,dir_mode=0700",
                 f"{base}/dav/",
@@ -410,7 +407,7 @@ def exercise_dav_mount(base, root, preserve_data, dav_headers):
             timeout=60,
         )
         if result.returncode != 0:
-            raise RuntimeError(f"could not mount Rust DAV service with davfs2: {result.stderr.strip() or result.stdout.strip()}")
+            raise RuntimeError(f"could not mount Rust DAV service with davfs2 (exit {result.returncode}): {result.stderr.strip() or result.stdout.strip()}")
         mounted = True
         remote = bucket / "bucket"
         source = remote / "mount-source.txt"
