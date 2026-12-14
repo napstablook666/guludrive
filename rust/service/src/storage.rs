@@ -576,18 +576,6 @@ impl Storage {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn seal_job(
-        &self,
-        intent: &WriteIntent,
-        carrier: &Path,
-        manifest: &Manifest,
-    ) -> Result<()> {
-        let part = &manifest.parts[0];
-        self.connection()?.execute("UPDATE jobs SET state='sealed',carrier=?1,format=?2,sha1=?3,size=?4,off=?5,length=?6,updated=?7 WHERE id=?8", params![carrier.to_string_lossy(), part.carrier.format, part.carrier.sha1, part.carrier.size, part.carrier.payload_offset, part.carrier.payload_size, now(), intent.id])?;
-        Ok(())
-    }
-
     pub(crate) fn record_remote(&self, intent: &WriteIntent, manifest: &Manifest) -> Result<i64> {
         let mut connection = self.connection()?;
         let tx = connection.transaction()?;
