@@ -1,18 +1,18 @@
 use axum::{
     body::Body,
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use std::{io, sync::Arc, time::SystemTime};
 
 use crate::{
+    AppState,
     auth::single_header,
     error::{Error, Result},
     google::Google,
     model::{Entry, Manifest, RemoteObject},
-    AppState,
 };
 
 const DATA_CSP: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
@@ -177,7 +177,11 @@ fn etag_matches(value: &str, etag: &str, weak: bool) -> Result<bool> {
     let mut matched = false;
     for token in value.split(',') {
         let token = token.trim();
-        let candidate = if weak { token.strip_prefix("W/").unwrap_or(token) } else { token };
+        let candidate = if weak {
+            token.strip_prefix("W/").unwrap_or(token)
+        } else {
+            token
+        };
         let quoted = candidate.strip_prefix("W/").unwrap_or(candidate);
         if quoted.len() < 2 || !quoted.starts_with('"') || !quoted.ends_with('"') {
             return Err(Error::invalid());
@@ -260,38 +264,94 @@ fn set_headers(
     inline: bool,
 ) -> Result<()> {
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&length.to_string()).map_err(|_| Error::corrupt())?);
-    headers.insert(header::ETAG, HeaderValue::from_str(&entry.etag()).map_err(|_| Error::corrupt())?);
-    let content_type = if entry.content_type.is_empty() { "application/octet-stream" } else { &entry.content_type };
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(content_type).map_err(|_| Error::corrupt())?);
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static(if kind == "mp4" { "none" } else { "bytes" }));
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&length.to_string()).map_err(|_| Error::corrupt())?,
+    );
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&entry.etag()).map_err(|_| Error::corrupt())?,
+    );
+    let content_type = if entry.content_type.is_empty() {
+        "application/octet-stream"
+    } else {
+        &entry.content_type
+    };
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type).map_err(|_| Error::corrupt())?,
+    );
+    headers.insert(
+        header::ACCEPT_RANGES,
+        HeaderValue::from_static(if kind == "mp4" { "none" } else { "bytes" }),
+    );
     let disposition = if inline { "inline" } else { "attachment" };
-    let filename = percent_encoding::utf8_percent_encode(&entry.name, percent_encoding::NON_ALPHANUMERIC);
-    headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&format!("{disposition}; filename*=UTF-8''{filename}")).map_err(|_| Error::corrupt())?);
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(DATA_CSP));
+    let filename =
+        percent_encoding::utf8_percent_encode(&entry.name, percent_encoding::NON_ALPHANUMERIC);
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("{disposition}; filename*=UTF-8''{filename}"))
+            .map_err(|_| Error::corrupt())?,
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DATA_CSP),
+    );
     let date: SystemTime = entry.mod_time.into();
-    headers.insert(header::LAST_MODIFIED, HeaderValue::from_str(&httpdate::fmt_http_date(date)).map_err(|_| Error::corrupt())?);
+    headers.insert(
+        header::LAST_MODIFIED,
+        HeaderValue::from_str(&httpdate::fmt_http_date(date)).map_err(|_| Error::corrupt())?,
+    );
     if let Some((start, end)) = range {
-        headers.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{}/{}", end - 1, entry.size)).map_err(|_| Error::corrupt())?);
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{}/{}", end - 1, entry.size))
+                .map_err(|_| Error::corrupt())?,
+        );
     }
     Ok(())
 }
 
 fn unix_seconds(date: SystemTime) -> i64 {
-    date.duration_since(SystemTime::UNIX_EPOCH).map(|value| value.as_secs() as i64).unwrap_or(-1)
+    date.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or(-1)
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn part(index: usize, offset: i64, length: i64, payload_offset: i64, id: &str) -> crate::model::ObjectPart {
+    fn part(
+        index: usize,
+        offset: i64,
+        length: i64,
+        payload_offset: i64,
+        id: &str,
+    ) -> crate::model::ObjectPart {
         crate::model::ObjectPart {
-            plan: crate::model::PartPlan { index, offset, length, kind: "bmp".into(), budget: 150_000_000 },
-            carrier: crate::model::Carrier { format: "guludrive-bmp-v2".into(), sha1: String::new(), size: payload_offset + length, payload_offset, payload_size: length },
-            remote: RemoteObject { id: id.into(), account_id: "account".into(), dedup_key: String::new(), sha1: String::new(), size: payload_offset + length },
+            plan: crate::model::PartPlan {
+                index,
+                offset,
+                length,
+                kind: "bmp".into(),
+                budget: 150_000_000,
+            },
+            carrier: crate::model::Carrier {
+                format: "guludrive-bmp-v2".into(),
+                sha1: String::new(),
+                size: payload_offset + length,
+                payload_offset,
+                payload_size: length,
+            },
+            remote: RemoteObject {
+                id: id.into(),
+                account_id: "account".into(),
+                dedup_key: String::new(),
+                sha1: String::new(),
+                size: payload_offset + length,
+            },
             upload_state: "confirmed".into(),
             album_state: "attached".into(),
             trash_state: String::new(),
@@ -303,7 +363,10 @@ mod tests {
         let manifest = Manifest {
             version: 1,
             logical_size: 7,
-            policy: crate::model::UploadPolicy { format: "bmp".into(), part_size: 150_000_000 },
+            policy: crate::model::UploadPolicy {
+                format: "bmp".into(),
+                part_size: 150_000_000,
+            },
             parts: vec![part(0, 0, 4, 86, "first"), part(1, 4, 3, 120, "second")],
             album_states: BTreeMap::new(),
         };

@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use crate::error::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use crate::error::{Error, Result};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,7 +18,9 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn etag(&self) -> String { format!("\"{}-{}\"", self.id, self.version) }
+    pub(crate) fn etag(&self) -> String {
+        format!("\"{}-{}\"", self.id, self.version)
+    }
 }
 
 #[derive(Clone)]
@@ -101,42 +103,86 @@ pub(crate) struct Manifest {
 
 impl Manifest {
     pub(crate) fn validate_read(&self, account: &str) -> Result<()> {
-        if self.version != 1 || self.logical_size < 0 || self.parts.is_empty()
-            || !matches!(self.policy.format.as_str(), "bmp" | "mp4") || self.policy.part_size <= 0
-        { return Err(Error::corrupt()); }
+        if self.version != 1
+            || self.logical_size < 0
+            || self.parts.is_empty()
+            || !matches!(self.policy.format.as_str(), "bmp" | "mp4")
+            || self.policy.part_size <= 0
+        {
+            return Err(Error::corrupt());
+        }
         let mut offset = 0;
         for (index, part) in self.parts.iter().enumerate() {
             let p = &part.plan;
             let c = &part.carrier;
             let r = &part.remote;
-            if p.index != index || p.offset != offset || p.length < 0 || p.length > self.logical_size - offset
+            if p.index != index
+                || p.offset != offset
+                || p.length < 0
+                || p.length > self.logical_size - offset
                 || (p.length == 0 && (self.logical_size != 0 || self.parts.len() != 1))
-                || p.budget <= 0 || !matches!(p.kind.as_str(), "bmp" | "mp4")
-                || c.format.is_empty() || c.size < 0 || c.size > p.budget || c.payload_offset < 0
-                || c.payload_offset > c.size || c.payload_size != p.length
-                || c.payload_size > c.size - c.payload_offset || c.size - c.payload_size > 1 << 20
-                || !reference(&r.id) || r.account_id != account || r.size != c.size
-                || (!c.sha1.is_empty() && !r.sha1.is_empty() && !c.sha1.eq_ignore_ascii_case(&r.sha1))
-                || !matches!(part.upload_state.as_str(), "queued" | "packing" | "sealed" | "uploading" | "uncertain" | "confirmed")
-                || !matches!(part.album_state.as_str(), "" | "attached" | "attaching" | "uncertain")
-            { return Err(Error::corrupt()); }
+                || p.budget <= 0
+                || !matches!(p.kind.as_str(), "bmp" | "mp4")
+                || c.format.is_empty()
+                || c.size < 0
+                || c.size > p.budget
+                || c.payload_offset < 0
+                || c.payload_offset > c.size
+                || c.payload_size != p.length
+                || c.payload_size > c.size - c.payload_offset
+                || c.size - c.payload_size > 1 << 20
+                || !reference(&r.id)
+                || r.account_id != account
+                || r.size != c.size
+                || (!c.sha1.is_empty()
+                    && !r.sha1.is_empty()
+                    && !c.sha1.eq_ignore_ascii_case(&r.sha1))
+                || !matches!(
+                    part.upload_state.as_str(),
+                    "queued" | "packing" | "sealed" | "uploading" | "uncertain" | "confirmed"
+                )
+                || !matches!(
+                    part.album_state.as_str(),
+                    "" | "attached" | "attaching" | "uncertain"
+                )
+            {
+                return Err(Error::corrupt());
+            }
             if part.upload_state != "confirmed" || !part.trash_state.is_empty() {
-                return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "object_busy"));
+                return Err(Error::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "object_busy",
+                ));
             }
             offset += p.length;
         }
-        if offset != self.logical_size { return Err(Error::corrupt()); }
+        if offset != self.logical_size {
+            return Err(Error::corrupt());
+        }
         for (album, states) in &self.album_states {
-            if !reference(album) || states.len() != self.parts.len()
-                || states.iter().any(|v| !matches!(v.as_str(), "" | "attached" | "attaching" | "uncertain"))
-            { return Err(Error::corrupt()); }
+            if !reference(album)
+                || states.len() != self.parts.len()
+                || states
+                    .iter()
+                    .any(|v| !matches!(v.as_str(), "" | "attached" | "attaching" | "uncertain"))
+            {
+                return Err(Error::corrupt());
+            }
         }
         Ok(())
     }
 
     pub(crate) fn carrier_kind(&self) -> &str {
-        let kind = self.parts.first().map(|p| p.plan.kind.as_str()).unwrap_or("");
-        if matches!(kind, "bmp" | "mp4") && self.parts.iter().all(|p| p.plan.kind == kind) { kind } else { "" }
+        let kind = self
+            .parts
+            .first()
+            .map(|p| p.plan.kind.as_str())
+            .unwrap_or("");
+        if matches!(kind, "bmp" | "mp4") && self.parts.iter().all(|p| p.plan.kind == kind) {
+            kind
+        } else {
+            ""
+        }
     }
 }
 
@@ -181,7 +227,11 @@ pub(crate) struct UploadSettings {
 
 impl Default for UploadSettings {
     fn default() -> Self {
-        Self { large_file_format: "bmp".into(), mp4_part_size: 6_000_000_000, bmp_part_size: 150_000_000 }
+        Self {
+            large_file_format: "bmp".into(),
+            mp4_part_size: 6_000_000_000,
+            bmp_part_size: 150_000_000,
+        }
     }
 }
 
@@ -190,7 +240,9 @@ impl UploadSettings {
         if !matches!(self.large_file_format.as_str(), "mp4" | "bmp")
             || !(1_000_000_000..=9_000_000_000).contains(&self.mp4_part_size)
             || !(100_000_000..=150_000_000).contains(&self.bmp_part_size)
-        { return Err(Error::invalid()); }
+        {
+            return Err(Error::invalid());
+        }
         Ok(())
     }
 }
@@ -200,8 +252,11 @@ pub(crate) fn reference(value: &str) -> bool {
 }
 
 pub(crate) fn timestamp(nanos: i64) -> Result<DateTime<Utc>> {
-    DateTime::from_timestamp(nanos.div_euclid(1_000_000_000), nanos.rem_euclid(1_000_000_000) as u32)
-        .ok_or_else(Error::corrupt)
+    DateTime::from_timestamp(
+        nanos.div_euclid(1_000_000_000),
+        nanos.rem_euclid(1_000_000_000) as u32,
+    )
+    .ok_or_else(Error::corrupt)
 }
 
 #[cfg(test)]
@@ -213,11 +268,32 @@ mod tests {
         Manifest {
             version: 1,
             logical_size: 4,
-            policy: UploadPolicy { format: "bmp".into(), part_size: 150_000_000 },
+            policy: UploadPolicy {
+                format: "bmp".into(),
+                part_size: 150_000_000,
+            },
             parts: vec![ObjectPart {
-                plan: PartPlan { index: 0, offset: 0, length: 4, kind: "bmp".into(), budget: 150_000_000 },
-                carrier: Carrier { format: "guludrive-bmp-v2".into(), sha1: String::new(), size: 100, payload_offset: 86, payload_size: 4 },
-                remote: RemoteObject { id: "remote".into(), account_id: "account".into(), dedup_key: String::new(), sha1: String::new(), size: 100 },
+                plan: PartPlan {
+                    index: 0,
+                    offset: 0,
+                    length: 4,
+                    kind: "bmp".into(),
+                    budget: 150_000_000,
+                },
+                carrier: Carrier {
+                    format: "guludrive-bmp-v2".into(),
+                    sha1: String::new(),
+                    size: 100,
+                    payload_offset: 86,
+                    payload_size: 4,
+                },
+                remote: RemoteObject {
+                    id: "remote".into(),
+                    account_id: "account".into(),
+                    dedup_key: String::new(),
+                    sha1: String::new(),
+                    size: 100,
+                },
                 upload_state: "confirmed".into(),
                 album_state: "attached".into(),
                 trash_state: String::new(),
@@ -240,4 +316,8 @@ mod tests {
     }
 }
 
-pub(crate) fn now() -> i64 { Utc::now().timestamp_nanos_opt().expect("current time fits SQLite nanoseconds") }
+pub(crate) fn now() -> i64 {
+    Utc::now()
+        .timestamp_nanos_opt()
+        .expect("current time fits SQLite nanoseconds")
+}

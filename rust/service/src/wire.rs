@@ -68,9 +68,17 @@ fn fields(mut raw: &[u8]) -> Result<Vec<Field<'_>>> {
         if tag >> 3 == 0 || tag >> 3 > 536_870_911 || out.len() >= 100_000 {
             return Err(Error::remote());
         }
-        let mut field = Field { number: tag >> 3, kind: tag & 7, bytes: &[], value: 0 };
+        let mut field = Field {
+            number: tag >> 3,
+            kind: tag & 7,
+            bytes: &[],
+            value: 0,
+        };
         let length = match field.kind {
-            0 => { field.value = consume(&mut raw)?; 0 },
+            0 => {
+                field.value = consume(&mut raw)?;
+                0
+            }
             1 => 8,
             2 => usize::try_from(consume(&mut raw)?).map_err(|_| Error::remote())?,
             5 => 4,
@@ -89,7 +97,9 @@ fn fields(mut raw: &[u8]) -> Result<Vec<Field<'_>>> {
 pub(crate) fn bytes_at<'a>(mut raw: &'a [u8], path: &[u64]) -> Result<&'a [u8]> {
     for number in path {
         let mut matching = fields(raw)?.into_iter().filter(|f| f.number == *number);
-        let Some(field) = matching.next() else { return Ok(&[]); };
+        let Some(field) = matching.next() else {
+            return Ok(&[]);
+        };
         if field.kind != 2 || matching.next().is_some() {
             return Err(Error::remote());
         }
@@ -116,8 +126,12 @@ pub(crate) fn validate_finalize(raw: &[u8]) -> Result<()> {
     let fields = fields(raw)?;
     let versions: Vec<_> = fields.iter().filter(|f| f.number == 1).collect();
     let objects: Vec<_> = fields.iter().filter(|f| f.number == 2).collect();
-    if versions.len() != 1 || versions[0].kind != 0 || versions[0].value != 2
-        || objects.len() != 1 || objects[0].kind != 2 || objects[0].bytes.is_empty()
+    if versions.len() != 1
+        || versions[0].kind != 0
+        || versions[0].value != 2
+        || objects.len() != 1
+        || objects[0].kind != 2
+        || objects[0].bytes.is_empty()
     {
         return Err(Error::remote());
     }

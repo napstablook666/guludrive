@@ -16,13 +16,12 @@ from pathlib import Path
 
 
 ACCOUNT = "0123456789abcdef0123456789abcdef"
-REMOTE_ID = "remote-object"
-USERNAME = "admin"
-PASSWORD = "smoke-password-123"
+REMOTE_IDS = ["legacy-part-0", "legacy-part-1"]
+USERNAME = "legacy-admin"
+PASSWORD = "legacy-" + "fixture-only"
 READY_TOKEN = "rust-smoke-ready"
 PAYLOAD = b"abcdef"
-CARRIER = b"\x00" * 86 + PAYLOAD
-
+PARTS = [PAYLOAD[:3], PAYLOAD[3:]]
 
 def field(number, value):
     tag = number << 3 | 2
@@ -35,49 +34,143 @@ def field(number, value):
     return bytes((tag,)) + bytes(prefix) + value
 
 
-def download_response(origin):
-    return field(1, field(5, field(3, field(5, origin + "/content/redirect1"))))
+
+def varint(value):
+    out = bytearray()
+    while value >= 128:
+        out.append((value & 127) | 128)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def integer_field(number, value):
+    return varint(number << 3) + varint(value)
+
+
+def proto_fields(raw):
+    fields = {}
+    offset = 0
+    while offset < len(raw):
+        tag, offset = read_varint(raw, offset)
+        number, kind = tag >> 3, tag & 7
+        if kind == 0:
+            value, offset = read_varint(raw, offset)
+        elif kind == 2:
+            length, offset = read_varint(raw, offset)
+            value = raw[offset : offset + length]
+            offset += length
+        elif kind == 1:
+            value = raw[offset : offset + 8]
+            offset += 8
+        elif kind == 5:
+            value = raw[offset : offset + 4]
+            offset += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type: {kind}")
+        fields.setdefault(number, []).append((kind, value))
+    return fields
+
+
+def read_varint(raw, offset):
+    value = 0
+    shift = 0
+    while offset < len(raw) and shift < 70:
+        byte = raw[offset]
+        offset += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, offset
+        shift += 7
+    raise ValueError("invalid protobuf varint")
+
+
+def proto_bytes(raw, number):
+    values = proto_fields(raw).get(number, [])
+    if len(values) != 1 or values[0][0] != 2:
+        raise ValueError(f"expected one length-delimited protobuf field {number}")
+    return values[0][1]
+
+def download_response(origin, remote_id):
+    path = f"{origin}/content/redirect1/{urllib.parse.quote(remote_id)}"
+    return field(1, field(5, field(3, field(5, path.encode()))))
 
 
 class GoogleFixture(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def reply(self, status, body=b"", content_type="application/x-protobuf", headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
-        self.rfile.read(length)
+        request_body = self.rfile.read(length)
         if self.path == "/auth":
             body = f"Auth=smoke-bearer\nExpiry={int(time.time()) + 3600}\n".encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.reply(200, body, "text/plain")
             return
         if self.path == "/download":
+            remote_id = proto_bytes(proto_bytes(proto_bytes(request_body, 1), 1), 1).decode()
             origin = f"http://{self.server.server_address[0]}:{self.server.server_address[1]}"
-            body = download_response(origin)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-protobuf")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.reply(200, download_response(origin, remote_id))
+            return
+        if self.path == "/upload":
+            self.reply(200, headers={"X-GUploader-UploadID": "fixture-upload"})
+            return
+        if self.path == "/commit":
+            self.reply(200, field(1, field(3, field(1, b"uploaded-object"))))
+            return
+        if self.path == "/create-album":
+            self.reply(200, field(1, field(1, b"fixture-created-album")))
+            return
+        if self.path == "/add-to-album":
+            self.reply(200)
             return
         self.send_error(404)
 
+    def do_PUT(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path != "/upload" or urllib.parse.parse_qs(parsed.query).get("upload_id") != ["fixture-upload"]:
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        self.server.remote_carriers["uploaded-object"] = self.rfile.read(length)
+        body = integer_field(1, 2) + field(2, b"finalized")
+        self.reply(200, body)
+
     def do_GET(self):
-        if self.path == "/content/redirect1":
+        path = urllib.parse.urlsplit(self.path).path
+        prefix = "/content/redirect1/"
+        if path.startswith(prefix):
+            remote_id = urllib.parse.unquote(path[len(prefix) :])
             self.send_response(302)
-            self.send_header("Location", "/content/redirect2")
+            self.send_header("Location", f"/content/redirect2/{urllib.parse.quote(remote_id)}")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if self.path == "/content/redirect2":
+        prefix = "/content/redirect2/"
+        if path.startswith(prefix):
+            remote_id = urllib.parse.unquote(path[len(prefix) :])
             self.send_response(302)
-            self.send_header("Location", "/content/remote")
+            self.send_header("Location", f"/content/remote/{urllib.parse.quote(remote_id)}")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if self.path != "/content/remote":
+        prefix = "/content/remote/"
+        if not path.startswith(prefix):
+            self.send_error(404)
+            return
+        remote_id = urllib.parse.unquote(path[len(prefix) :])
+        carrier = self.server.remote_carriers.get(remote_id)
+        if carrier is None:
             self.send_error(404)
             return
         requested = self.headers.get("Range")
@@ -87,15 +180,17 @@ class GoogleFixture(BaseHTTPRequestHandler):
                 self.send_error(416)
                 return
             start, end = (int(value) for value in match.groups())
-            if start < 0 or end < start or end >= len(CARRIER):
+            if start < 0 or end < start or end >= len(carrier):
                 self.send_error(416)
                 return
-            body = CARRIER[start : end + 1]
-            self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{end}/{len(CARRIER)}")
+            body = carrier[start : end + 1]
+            status = 206
         else:
-            body = CARRIER
-            self.send_response(200)
+            body = carrier
+            status = 200
+        self.send_response(status)
+        if requested:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(carrier)}")
         self.send_header("Content-Type", "image/bmp")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -103,44 +198,60 @@ class GoogleFixture(BaseHTTPRequestHandler):
 
 
 def make_fixture(root):
-    schema_path = Path(__file__).resolve().parents[1] / "src" / "schema.sql"
-    schema = schema_path.read_text(encoding="utf-8")
+    schema_path = Path(__file__).resolve().parent / "fixtures" / "legacy-v3.sql"
     now = time.time_ns()
-    manifest = {
-        "version": 1,
-        "logicalSize": len(PAYLOAD),
-        "policy": {"format": "bmp", "partSize": 150000000},
-        "parts": [
+    carriers = [b"\x00" * 86 + part for part in PARTS]
+    parts = []
+    for index, (remote_id, payload, carrier) in enumerate(zip(REMOTE_IDS, PARTS, carriers)):
+        parts.append(
             {
-                "plan": {"index": 0, "offset": 0, "length": len(PAYLOAD), "kind": "bmp", "budget": 150000000},
+                "plan": {
+                    "index": index,
+                    "offset": index * len(payload),
+                    "length": len(payload),
+                    "kind": "bmp",
+                    "budget": 150000000,
+                },
                 "carrier": {
                     "format": "guludrive-bmp-v2",
                     "sha1": "",
-                    "size": len(CARRIER),
+                    "size": len(carrier),
                     "payloadOffset": 86,
-                    "payloadSize": len(PAYLOAD),
+                    "payloadSize": len(payload),
                 },
                 "remote": {
-                    "id": REMOTE_ID,
+                    "id": remote_id,
                     "accountID": ACCOUNT,
-                    "dedupKey": "fixture-dedup",
+                    "dedupKey": f"legacy-dedup-{index}",
                     "sha1": "",
-                    "size": len(CARRIER),
+                    "size": len(carrier),
                 },
                 "uploadState": "confirmed",
                 "albumState": "attached",
                 "trashState": "",
             }
-        ],
+        )
+    manifest = {
+        "version": 1,
+        "logicalSize": len(PAYLOAD),
+        "policy": {"format": "bmp", "partSize": 150000000},
+        "parts": parts,
+        "albumStates": {"fixture-album": ["attached"] * len(parts)},
     }
-    db_path = root / "store.db"
-    with sqlite3.connect(db_path) as db:
-        db.executescript(schema)
+    with sqlite3.connect(root / "store.db") as db:
+        db.executescript(schema_path.read_text(encoding="utf-8"))
         db.execute(
             "INSERT INTO accounts(id,email,android_id,master_token) VALUES(?,?,?,?)",
             (ACCOUNT, "fixture@example.test", "01234567", "fixture-master-token"),
         )
-        db.execute("INSERT INTO settings(key,value) VALUES(?,?)", ("google.selected_account", ACCOUNT))
+        db.executemany(
+            "INSERT INTO settings(key,value) VALUES(?,?)",
+            [
+                ("google.selected_account", ACCOUNT),
+                ("admin.username", USERNAME),
+                ("admin.password_hash", "$2b$04$P8DGBZQgd/zJBrtYJmHut.WZLlp9/XhIRe8fyOzs8Nji.0J05AmoC"),
+            ],
+        )
         db.execute(
             "INSERT INTO entries(id,parent,name,dir,mtime,content_type) VALUES(?,?,?,?,?,?)",
             (2, 1, "bucket", 1, now, ""),
@@ -151,14 +262,25 @@ def make_fixture(root):
         )
         db.execute(
             "INSERT INTO objects(id,account,remote,dedup,sha1,size,format,off,length,unused_at,state,parts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (1, ACCOUNT, REMOTE_ID, "fixture-dedup", "", len(CARRIER), "guludrive-bmp-v2", 86, len(PAYLOAD), 0, "live", json.dumps(manifest)),
+            (
+                1,
+                ACCOUNT,
+                REMOTE_IDS[0],
+                "legacy-dedup-0",
+                "",
+                len(carriers[0]),
+                "guludrive-bmp-v2",
+                86,
+                len(PARTS[0]),
+                0,
+                "live",
+                json.dumps(manifest, separators=(",", ":")),
+            ),
         )
         db.execute(
             "INSERT INTO entries(id,parent,name,dir,object,size,mtime,content_type) VALUES(?,?,?,?,?,?,?,?)",
             (3, 2, "fixture.txt", 0, 1, len(PAYLOAD), now, "text/plain"),
         )
-        db.commit()
-
 
 def request(url, method="GET", data=None, headers=None):
     request = urllib.request.Request(url, method=method, data=data, headers=headers or {})
@@ -192,8 +314,11 @@ with socket.socket() as sock:
     port = sock.getsockname()[1]
 
 fixture_server = ThreadingHTTPServer(("127.0.0.1", 0), GoogleFixture)
+fixture_server.remote_carriers = {
+    remote_id: b"\x00" * 86 + part for remote_id, part in zip(REMOTE_IDS, PARTS)
+}
 threading.Thread(target=fixture_server.serve_forever, daemon=True).start()
-mock_origin = f"http://127.0.0.1:{fixture_server.server_address[1]}/"
+mock_origin = f"http://127.0.0.1:{fixture_server.server_address[1]}"
 
 with tempfile.TemporaryDirectory() as data_dir:
     root = Path(data_dir)
@@ -210,11 +335,19 @@ with tempfile.TemporaryDirectory() as data_dir:
     try:
         wait_ready(base, server)
 
+        with request(base + "/") as response:
+            home = response.read().decode()
+            assert "<title>GuluDrive</title>" in home
+            assert "assets/" in home
+            asset_paths = re.findall(r'(?:src|href)="([^"]*assets/[^"]+)"', home)
+            assert asset_paths
+            asset_url = urllib.parse.urljoin(base + "/", asset_paths[0])
+            with request(asset_url) as asset_response:
+                assert asset_response.status == 200 and asset_response.read()
+            with request(base + "/account") as route_response:
+                assert route_response.status == 200 and "<title>GuluDrive</title>" in route_response.read().decode()
         with request(base + "/api/setup") as response:
-            assert json.loads(response.read()) == {"initialized": False}
-        with json_request(base + "/api/setup", {"username": USERNAME, "password": PASSWORD}) as response:
             assert json.loads(response.read()) == {"initialized": True}
-
         with json_request(base + "/api/session", {"username": USERNAME, "password": PASSWORD}) as response:
             cookie = response.headers["Set-Cookie"].split(";", 1)[0]
             assert json.loads(response.read())["username"] == USERNAME
@@ -228,9 +361,9 @@ with tempfile.TemporaryDirectory() as data_dir:
             assert listing["entries"][0]["name"] == "fixture.txt"
         with request(base + "/api/file?path=%2Fbucket%2Ffixture.txt", headers={"Cookie": cookie}) as response:
             assert response.read() == PAYLOAD
-        with request(base + "/api/file?path=%2Fbucket%2Ffixture.txt", headers={"Cookie": cookie, "Range": "bytes=1-3"}) as response:
-            assert response.status == 206 and response.read() == b"bcd"
-            assert response.headers["Content-Range"] == "bytes 1-3/6"
+        with request(base + "/api/file?path=%2Fbucket%2Ffixture.txt", headers={"Cookie": cookie, "Range": "bytes=2-4"}) as response:
+            assert response.status == 206 and response.read() == b"cde"
+            assert response.headers["Content-Range"] == "bytes 2-4/6"
 
         try:
             request(base + "/api/file?path=%2Fbucket%2Ffixture.txt", headers={"Cookie": cookie, "Range": "bytes=99-"})
@@ -241,15 +374,66 @@ with tempfile.TemporaryDirectory() as data_dir:
             raise AssertionError("an unsatisfiable range must return 416")
 
         basic = base64.b64encode(f"{USERNAME}:{PASSWORD}".encode()).decode()
-        dav_headers = {"Authorization": f"Basic {basic}"}
+        dav_headers = {"Authorization": f"Basic {basic}", "Origin": base}
         with request(base + "/dav/", method="OPTIONS", headers=dav_headers) as response:
             assert response.status == 200 and "PROPFIND" in response.headers["Allow"]
-        with request(base + "/dav/bucket/fixture.txt", method="PROPFIND", headers={**dav_headers, "Depth": "0"}) as response:
-            assert response.status == 207 and b"fixture.txt" in response.read()
+        with request(base + "/dav/bucket/fixture.txt", headers=dav_headers) as response:
+            assert response.status == 200 and response.read() == PAYLOAD
         with request(base + "/dav/bucket/fixture.txt", method="HEAD", headers=dav_headers) as response:
             assert response.status == 200 and response.headers["Content-Length"] == "6"
+        with request(base + "/dav/bucket/fixture.txt", method="PROPFIND", headers={**dav_headers, "Depth": "0"}) as response:
+            assert response.status == 207 and b"fixture.txt" in response.read()
         with request(base + "/dav/bucket/fixture.txt", headers={**dav_headers, "Range": "bytes=-2"}) as response:
             assert response.status == 206 and response.read() == b"ef"
+        with request(base + "/dav/bucket", method="PROPFIND", headers={**dav_headers, "Depth": "1"}) as response:
+            body = response.read()
+            assert response.status == 207 and b"fixture.txt" in body
+        with request(base + "/dav/", method="PROPFIND", headers={**dav_headers, "Depth": "infinity"}) as response:
+            body = response.read()
+            assert response.status == 207 and b"fixture.txt" in body
+
+        try:
+            request(base + "/dav/bucket/fixture.txt", headers={**dav_headers, "If": "([etag])"})
+        except urllib.error.HTTPError as error:
+            assert error.code == 501
+            assert json.loads(error.read())["code"] == "dav_if_not_implemented"
+        else:
+            raise AssertionError("DAV If conditions must fail closed with 501")
+        with request(base + "/dav/bucket/new-folder", method="MKCOL", headers=dav_headers) as response:
+            assert response.status == 201
+        with request(
+            base + "/dav/bucket/fixture.txt",
+            method="COPY",
+            headers={**dav_headers, "Destination": base + "/dav/bucket/copied.txt", "Depth": "0"},
+        ) as response:
+            assert response.status == 201
+        with request(
+            base + "/dav/bucket/copied.txt",
+            method="MOVE",
+            headers={**dav_headers, "Destination": base + "/dav/bucket/moved.txt"},
+        ) as response:
+            assert response.status == 201
+        with request(base + "/dav/bucket/moved.txt", headers=dav_headers) as response:
+            assert response.read() == PAYLOAD
+
+        upload = b"new-payload-readback"
+        with request(
+            base + "/dav/bucket/uploaded.txt",
+            method="PUT",
+            data=upload,
+            headers={**dav_headers, "Content-Type": "text/plain"},
+        ) as response:
+            assert response.status == 201
+        with request(base + "/api/file?path=%2Fbucket%2Fuploaded.txt", headers={"Cookie": cookie}) as response:
+            assert response.read() == upload
+        with request(base + "/dav/bucket/uploaded.txt", method="DELETE", headers=dav_headers) as response:
+            assert response.status == 204
+        try:
+            request(base + "/api/file?path=%2Fbucket%2Fuploaded.txt", headers={"Cookie": cookie})
+        except urllib.error.HTTPError as error:
+            assert error.code == 404
+        else:
+            raise AssertionError("deleted upload must not remain readable")
     finally:
         server.terminate()
         server.wait(timeout=10)

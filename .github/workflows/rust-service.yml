@@ -5,23 +5,65 @@ on:
   push:
     paths:
       - 'rust/**'
+      - 'app/command/rust.go'
+      - 'app/command/rust_test.go'
+      - 'app/private.go'
+      - 'app/rust_service_lock_test.go'
+      - 'web/**'
+      - 'scripts/fetch-fonts.sh'
+      - 'internal/webui/**'
       - '.github/workflows/rust-service.yml'
   pull_request:
     paths:
       - 'rust/**'
+      - 'app/command/rust.go'
+      - 'app/command/rust_test.go'
+      - 'app/private.go'
+      - 'app/rust_service_lock_test.go'
+      - 'web/**'
+      - 'scripts/fetch-fonts.sh'
+      - 'internal/webui/**'
       - '.github/workflows/rust-service.yml'
 
 permissions:
   contents: read
 
 jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: MiSans faces
+        run: bash scripts/fetch-fonts.sh
+      - name: Build Web bundle
+        run: |
+          cd web
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle
+          path: internal/webui/dist
+          if-no-files-found: error
+          retention-days: 1
+
   check:
+    needs: web
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: rust
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-bundle
+          path: internal/webui/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -33,6 +75,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --release -p guludrive-service
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
       - name: Protocol smoke test
         run: python ../rust/service/tests/smoke.py
         env:
@@ -43,3 +88,25 @@ jobs:
           name: guludrive-service-${{ runner.os }}-${{ github.sha }}
           path: rust/target/release/guludrive-service
           if-no-files-found: error
+          retention-days: 7
+
+  windows-lock-interop:
+    needs: web
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-bundle
+          path: internal/webui/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: go.sum
+      - name: Build Rust service
+        run: cargo build --release --manifest-path rust/Cargo.toml -p guludrive-service
+      - name: Verify Go and Rust lock both ways
+        run: go test ./app -run '^TestRustServiceLockInteroperability$' -count=1
+        env:
+          GULUDRIVE_SERVICE_BIN: ${{ github.workspace }}/rust/target/release/guludrive-service.exe

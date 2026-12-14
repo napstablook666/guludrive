@@ -207,15 +207,34 @@ func rustBinary() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve GuluDrive executable: %w", err)
 	}
-	name := "guludrive-service"
+	extension := ""
 	if runtime.GOOS == "windows" {
-		name += ".exe"
+		extension = ".exe"
 	}
-	candidate := filepath.Join(filepath.Dir(executable), name)
-	if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
-		return candidate, nil
+	candidates := make([]string, 0, 2)
+	if target := rustTarget(); target != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(executable), "guludrive-service-"+target+extension))
 	}
-	return "", fmt.Errorf("Rust service executable not found; searched %s", candidate)
+	candidates = append(candidates, filepath.Join(filepath.Dir(executable), "guludrive-service"+extension))
+	for _, candidate := range candidates {
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("Rust service executable not found; searched %s", strings.Join(candidates, ", "))
+}
+func rustTarget() string {
+	return rustTargetFor(runtime.GOOS, runtime.GOARCH)
+}
+
+func rustTargetFor(goos, goarch string) string {
+	if goarch != "amd64" && goarch != "arm64" {
+		return ""
+	}
+	if goos != "windows" && goos != "linux" && goos != "darwin" {
+		return ""
+	}
+	return goos + "-" + goarch
 }
 
 func rustBaseURL(listen string) (string, error) {

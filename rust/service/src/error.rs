@@ -1,4 +1,8 @@
-use axum::{Json, http::StatusCode, response::{IntoResponse, Response}};
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde_json::json;
 
 #[derive(Debug)]
@@ -47,25 +51,45 @@ impl Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let mut response = (self.status, Json(json!({
-            "error": self.status.canonical_reason().unwrap_or("Error"),
-            "code": self.code,
-        }))).into_response();
+        let mut response = (
+            self.status,
+            Json(json!({
+                "error": self.status.canonical_reason().unwrap_or("Error"),
+                "code": self.code,
+            })),
+        )
+            .into_response();
         let headers = response.headers_mut();
-        headers.insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
-        headers.insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
-        headers.insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
-        headers.insert("x-frame-options", axum::http::HeaderValue::from_static("DENY"));
+        headers.insert(
+            "cache-control",
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        headers.insert(
+            "x-content-type-options",
+            axum::http::HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            "referrer-policy",
+            axum::http::HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            "x-frame-options",
+            axum::http::HeaderValue::from_static("DENY"),
+        );
         response
     }
 }
 
 impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self { Self::database() }
+    fn from(_: rusqlite::Error) -> Self {
+        Self::database()
+    }
 }
 
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self { Self::new(StatusCode::INTERNAL_SERVER_ERROR, "local_io_failed") }
+    fn from(_: std::io::Error) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "local_io_failed")
+    }
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -74,6 +98,5 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;

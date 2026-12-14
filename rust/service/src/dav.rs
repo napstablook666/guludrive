@@ -1,24 +1,30 @@
 use axum::{
     body::Body,
     extract::{OriginalUri, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use quick_xml::{events::Event, name::ResolveResult, reader::NsReader};
 use std::{sync::Arc, time::SystemTime};
 
 use crate::{
+    AppState, MAX_JSON,
     auth::{origin_gate, request_origin, single_header},
     error::{Error, Result},
     file,
     model::Entry,
     storage::normalize_path,
-    upload_file, AppState, MAX_JSON,
+    upload_file,
 };
 
 const ALLOW: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, COPY, MOVE";
 const PROPERTIES: &[&str] = &[
-    "displayname", "getcontentlength", "getlastmodified", "resourcetype", "getetag", "getcontenttype",
+    "displayname",
+    "getcontentlength",
+    "getlastmodified",
+    "resourcetype",
+    "getetag",
+    "getcontenttype",
 ];
 
 pub(crate) async fn handle(
@@ -34,10 +40,15 @@ pub(crate) async fn handle(
         Err(error) => {
             let mut response = error.into_response();
             if response.status() == StatusCode::UNAUTHORIZED {
-                response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"guludrive\", charset=\"UTF-8\""));
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"guludrive\", charset=\"UTF-8\""),
+                );
             }
             if response.status() == StatusCode::METHOD_NOT_ALLOWED {
-                response.headers_mut().insert(header::ALLOW, HeaderValue::from_static(ALLOW));
+                response
+                    .headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static(ALLOW));
             }
             response
         }
@@ -54,7 +65,10 @@ async fn dispatch(
     origin_gate(headers, state.public_origin.as_deref(), &method, false)?;
     state.security.basic(headers).await?;
     if !ALLOW.split(", ").any(|allowed| allowed == method.as_str()) {
-        return Err(Error::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"));
+        return Err(Error::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+        ));
     }
     if headers.contains_key("if") {
         return Err(Error::unsupported("dav_if_not_implemented"));
@@ -68,7 +82,11 @@ async fn dispatch(
         "PROPFIND" => propfind(state, &path, headers, body).await,
         "PUT" => {
             let (entry, created) = upload_file(state, &path, headers, body).await?;
-            let status = if created { StatusCode::CREATED } else { StatusCode::NO_CONTENT };
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::NO_CONTENT
+            };
             with_etag(status, &entry)
         }
         "DELETE" => {
@@ -78,7 +96,10 @@ async fn dispatch(
         "MKCOL" => {
             let raw = crate::limited_body(body, MAX_JSON).await?;
             if !raw.is_empty() {
-                return Err(Error::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "mkcol_body_not_supported"));
+                return Err(Error::new(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "mkcol_body_not_supported",
+                ));
             }
             let entry = state.store.mkdir(&path).map_err(|error| {
                 if state.store.lookup(&path).is_ok() {
@@ -98,23 +119,45 @@ async fn dispatch(
             };
             let depth = depth(headers)?;
             let recursive = method == Method::MOVE || depth != 0;
-            let (entry, created) = state.store.transfer(&path, &destination, method == Method::MOVE, overwrite, recursive, headers)?;
-            with_etag(if created { StatusCode::CREATED } else { StatusCode::NO_CONTENT }, &entry)
+            let (entry, created) = state.store.transfer(
+                &path,
+                &destination,
+                method == Method::MOVE,
+                overwrite,
+                recursive,
+                headers,
+            )?;
+            with_etag(
+                if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::NO_CONTENT
+                },
+                &entry,
+            )
         }
-        _ => Err(Error::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")),
+        _ => Err(Error::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+        )),
     }
 }
 
 fn with_etag(status: StatusCode, entry: &Entry) -> Result<Response> {
     let mut response = status.into_response();
-    response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&entry.etag()).map_err(|_| Error::corrupt())?);
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&entry.etag()).map_err(|_| Error::corrupt())?,
+    );
     Ok(response)
 }
 
 // OriginalUri contains the escaped path. Decode exactly once here, never again
 // in Storage; a literal %2e%2e filename must stay distinct from a parent segment.
 fn mounted_path(raw: &str) -> Result<String> {
-    let path = percent_encoding::percent_decode_str(raw).decode_utf8().map_err(|_| Error::invalid())?;
+    let path = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| Error::invalid())?;
     if path == "/dav" || path == "/dav/" {
         return Ok("/".into());
     }
@@ -172,14 +215,21 @@ fn requested_properties(raw: &[u8]) -> Result<(Vec<Property>, bool)> {
     loop {
         let (namespace, event) = reader.read_resolved_event().map_err(|_| Error::invalid())?;
         let namespace = match namespace {
-            ResolveResult::Bound(value) => std::str::from_utf8(value.as_ref()).map_err(|_| Error::invalid())?.to_owned(),
+            ResolveResult::Bound(value) => std::str::from_utf8(value.as_ref())
+                .map_err(|_| Error::invalid())?
+                .to_owned(),
             ResolveResult::Unbound => String::new(),
             ResolveResult::Unknown(_) => return Err(Error::invalid()),
         };
         match event {
             Event::Start(element) | Event::Empty(element) => {
-                let name = std::str::from_utf8(element.local_name().as_ref()).map_err(|_| Error::invalid())?.to_owned();
-                let empty = text.as_bytes().get(reader.buffer_position().saturating_sub(2) as usize) == Some(&b'/');
+                let name = std::str::from_utf8(element.local_name().as_ref())
+                    .map_err(|_| Error::invalid())?
+                    .to_owned();
+                let empty = text
+                    .as_bytes()
+                    .get(reader.buffer_position().saturating_sub(2) as usize)
+                    == Some(&b'/');
                 match stack.len() {
                     0 => {
                         if root_seen || name != "propfind" || namespace != "DAV:" {
@@ -188,13 +238,19 @@ fn requested_properties(raw: &[u8]) -> Result<(Vec<Property>, bool)> {
                         root_seen = true;
                     }
                     1 => {
-                        if namespace != "DAV:" || !matches!(name.as_str(), "prop" | "allprop" | "propname") || mode.is_some() {
+                        if namespace != "DAV:"
+                            || !matches!(name.as_str(), "prop" | "allprop" | "propname")
+                            || mode.is_some()
+                        {
                             return Err(Error::invalid());
                         }
                         mode = Some(name.clone());
                     }
                     2 if stack[1] == "prop" => {
-                        let property = Property { namespace, name: name.clone() };
+                        let property = Property {
+                            namespace,
+                            name: name.clone(),
+                        };
                         if !requested.contains(&property) {
                             requested.push(property);
                         }
@@ -226,32 +282,72 @@ fn requested_properties(raw: &[u8]) -> Result<(Vec<Property>, bool)> {
 }
 
 fn all_properties() -> Vec<Property> {
-    PROPERTIES.iter().map(|name| Property { namespace: "DAV:".into(), name: (*name).into() }).collect()
+    PROPERTIES
+        .iter()
+        .map(|name| Property {
+            namespace: "DAV:".into(),
+            name: (*name).into(),
+        })
+        .collect()
 }
 
-async fn propfind(state: &AppState, path: &str, headers: &HeaderMap, body: Body) -> Result<Response> {
+async fn propfind(
+    state: &AppState,
+    path: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response> {
     let raw = crate::limited_body(body, MAX_JSON).await?;
     let (properties, names_only) = requested_properties(&raw)?;
     let entries = state.store.walk(path, depth(headers)?)?;
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
+    let mut xml =
+        String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
     for entry in entries {
-        xml.push_str(&format!("<D:response><D:href>{}</D:href>", escape(&href(&entry.path, entry.is_dir))));
+        xml.push_str(&format!(
+            "<D:response><D:href>{}</D:href>",
+            escape(&href(&entry.path, entry.is_dir))
+        ));
         for known in [true, false] {
-            let subset: Vec<_> = properties.iter().filter(|property| (property.namespace == "DAV:" && PROPERTIES.contains(&property.name.as_str())) == known).collect();
+            let subset: Vec<_> = properties
+                .iter()
+                .filter(|property| {
+                    (property.namespace == "DAV:" && PROPERTIES.contains(&property.name.as_str()))
+                        == known
+                })
+                .collect();
             if subset.is_empty() {
                 continue;
             }
             xml.push_str("<D:propstat><D:prop>");
             for property in subset {
-                let value = if known && !names_only { property_value(&entry, &property.name) } else { String::new() };
-                xml.push_str(&format!("<P:{} xmlns:P=\"{}\">{}</P:{}>", property.name, escape(&property.namespace), value, property.name));
+                let value = if known && !names_only {
+                    property_value(&entry, &property.name)
+                } else {
+                    String::new()
+                };
+                xml.push_str(&format!(
+                    "<P:{} xmlns:P=\"{}\">{}</P:{}>",
+                    property.name,
+                    escape(&property.namespace),
+                    value,
+                    property.name
+                ));
             }
-            xml.push_str(if known { "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>" } else { "</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>" });
+            xml.push_str(if known {
+                "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+            } else {
+                "</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>"
+            });
         }
         xml.push_str("</D:response>");
     }
     xml.push_str("</D:multistatus>");
-    Ok((StatusCode::MULTI_STATUS, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml).into_response())
+    Ok((
+        StatusCode::MULTI_STATUS,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response())
 }
 
 fn property_value(entry: &Entry, name: &str) -> String {
@@ -267,7 +363,15 @@ fn property_value(entry: &Entry, name: &str) -> String {
 }
 
 fn href(path: &str, directory: bool) -> String {
-    let segments = path.split('/').filter(|segment| !segment.is_empty()).map(|segment| percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("/");
+    let segments = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC)
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     let mut result = format!("/dav/{segments}");
     if directory && !result.ends_with('/') {
         result.push('/');
@@ -276,5 +380,10 @@ fn href(path: &str, directory: bool) -> String {
 }
 
 fn escape(value: &str) -> String {
-    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
