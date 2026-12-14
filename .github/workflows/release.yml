@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   GOTOOLCHAIN: go1.27.3
@@ -89,6 +89,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: sidecar-${{ matrix.target }}
       - name: Build Rust sidecar
         run: cargo build --release --manifest-path rust/Cargo.toml --target ${{ matrix.target }} -p guludrive-service
       - name: Stage sidecar

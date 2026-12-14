@@ -772,9 +772,26 @@ fn default_data_root() -> std::result::Result<PathBuf, Box<dyn std::error::Error
         .ok_or_else(|| "Rust service executable has no parent directory".into())
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("register SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let addr = env::var("GULUDRIVE_LISTEN")
+    let addr: std::net::SocketAddr = env::var("GULUDRIVE_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse()?;
     let root = default_data_root()?;
@@ -811,6 +828,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .layer(TraceLayer::new_for_http());
     let listener = TcpListener::bind(addr).await?;
     eprintln!("GuluDrive Rust service listening on http://{addr}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
 }

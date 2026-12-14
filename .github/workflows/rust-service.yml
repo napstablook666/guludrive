@@ -67,6 +67,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Compile and test
@@ -100,6 +103,9 @@ jobs:
           name: web-bundle
           path: internal/webui/dist
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.3'
