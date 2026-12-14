@@ -11,6 +11,22 @@ import (
 	"guludrive/internal/database"
 )
 
+type rollbackAccounts struct {
+	id string
+}
+
+func (a rollbackAccounts) Accounts(ctx context.Context) ([]core.Account, error) {
+	return []core.Account{{ID: a.id, Selected: true}}, ctx.Err()
+}
+
+func (rollbackAccounts) Login(context.Context, string) (core.Account, error) {
+	return core.Account{}, core.ErrUnsupported
+}
+
+func (rollbackAccounts) Select(context.Context, string) error { return core.ErrUnsupported }
+
+func (rollbackAccounts) Remove(context.Context, string) error { return core.ErrUnsupported }
+
 // TestRustWrittenDataReadback opens the data directory produced by the Rust
 // protocol smoke and reads it through the legacy Go store. The workflow runs
 // this test only after the Rust process has written the same directory.
@@ -48,7 +64,7 @@ func TestRustWrittenDataReadback(t *testing.T) {
 		DB:           db,
 		DataDir:      dataDir,
 		Backend:      backend,
-		Accounts:     &fakeAccounts{},
+		Accounts:     rollbackAccounts{id: "0123456789abcdef0123456789abcdef"},
 		Packer:       fakePacker{},
 		UploadPolicy: policy,
 	})

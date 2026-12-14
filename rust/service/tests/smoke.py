@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import socket
+import contextlib
 import sqlite3
 import subprocess
 import tempfile
@@ -356,22 +357,19 @@ def benchmark_dav_listing(base, headers):
         writer.writerow(["implementation", "iteration", "elapsed_ns", "response_bytes", "entries", "status"])
     errors = []
     parsed = urllib.parse.urlsplit(base)
+    connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=30)
     try:
         for iteration in range(samples):
-            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=30)
-            try:
-                started = time.perf_counter_ns()
-                connection.request(
-                    "PROPFIND",
-                    "/dav/bucket/benchmark/",
-                    headers={**headers, "Depth": "1"},
-                )
-                response = connection.getresponse()
-                body = response.read()
-                status = response.status
-                elapsed = time.perf_counter_ns() - started
-            finally:
-                connection.close()
+            started = time.perf_counter_ns()
+            connection.request(
+                "PROPFIND",
+                "/dav/bucket/benchmark/",
+                headers={**headers, "Depth": "1"},
+            )
+            response = connection.getresponse()
+            body = response.read()
+            status = response.status
+            elapsed = time.perf_counter_ns() - started
             document = ET.fromstring(body)
             entry_count = sum(element.tag.endswith("}response") for element in document.iter())
             if status != 207 or entry_count != expected_entries:
@@ -379,6 +377,7 @@ def benchmark_dav_listing(base, headers):
             if writer:
                 writer.writerow(["rust", iteration, elapsed, len(body), entry_count, status])
     finally:
+        connection.close()
         if output:
             output.close()
     if errors:
@@ -411,7 +410,7 @@ def exercise_dav_mount(base, root, preserve_data, dav_headers):
             timeout=60,
         )
         if result.returncode != 0:
-            raise RuntimeError("could not mount Rust DAV service with davfs2")
+            raise RuntimeError(f"could not mount Rust DAV service with davfs2: {result.stderr.strip() or result.stdout.strip()}")
         mounted = True
         remote = bucket / "bucket"
         source = remote / "mount-source.txt"
@@ -459,7 +458,10 @@ if fixture_server.carrier_dir:
         (carrier_dir / remote_id).write_bytes(carrier)
 
 rollback_data_dir = os.environ.get("GULUDRIVE_ROLLBACK_DATA_DIR", "")
-with tempfile.TemporaryDirectory() as data_dir:
+if rollback_data_dir:
+    Path(rollback_data_dir).mkdir(parents=True, exist_ok=True)
+data_context = contextlib.nullcontext(rollback_data_dir) if rollback_data_dir else tempfile.TemporaryDirectory()
+with data_context as data_dir:
     root = Path(data_dir)
     make_fixture(root)
     env = os.environ.copy()
@@ -580,13 +582,6 @@ with tempfile.TemporaryDirectory() as data_dir:
     finally:
         server.terminate()
         server.wait(timeout=10)
-        if rollback_data_dir:
-            destination = Path(rollback_data_dir)
-            destination.mkdir(parents=True, exist_ok=True)
-            for name in ("store.db", "store.db-wal", "store.db-shm"):
-                source = root / name
-                if source.exists():
-                    shutil.copy2(source, destination / name)
 
 fixture_server.shutdown()
 fixture_server.server_close()
