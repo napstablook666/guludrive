@@ -56,6 +56,7 @@ struct AppState {
     security: Arc<auth::Security>,
     google: Arc<Google>,
     public_origin: Option<String>,
+    ready_token: String,
 }
 
 #[derive(Deserialize)]
@@ -100,12 +101,22 @@ struct TransferInput {
 }
 
 #[derive(Serialize)]
+struct GDirectView {
+    enabled: bool,
+    ip: &'static str,
+    selecting: bool,
+}
+
+#[derive(Serialize)]
 struct StatusView {
     version: &'static str,
     service: &'static str,
     dav: &'static str,
     #[serde(rename = "googleReady")]
     google_ready: bool,
+    gdirect: GDirectView,
+    #[serde(rename = "readyToken", skip_serializing_if = "Option::is_none")]
+    ready_token: Option<String>,
 }
 
 fn json<T: Serialize>(status: StatusCode, value: &T) -> Response {
@@ -161,14 +172,24 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     if headers.get(header::HOST).is_none() {
         return error(Error::invalid());
     }
-    let ready = state
-        .store
-        .accounts()
-        .map(|accounts| accounts.iter().any(|account| account.selected))
-        .unwrap_or(false);
+    let ready_probe = !state.ready_token.is_empty()
+        && headers.get("x-guludrive-ready").and_then(|value| value.to_str().ok()) == Some(state.ready_token.as_str());
+    if !ready_probe {
+        if let Err(err) = state.security.session(&headers) {
+            return error(err);
+        }
+    }
+    let ready = state.store.accounts().map(|accounts| accounts.iter().any(|account| account.selected)).unwrap_or(false);
     json(
         StatusCode::OK,
-        &StatusView { version: "rust-service-0.5.0", service: "rust", dav: "ready", google_ready: ready },
+        &StatusView {
+            version: "rust-service-0.5.0",
+            service: "rust",
+            dav: "ready",
+            google_ready: ready,
+            gdirect: GDirectView { enabled: false, ip: "", selecting: false },
+            ready_token: ready_probe.then(|| state.ready_token.clone()),
+        },
     )
 }
 
@@ -559,16 +580,26 @@ fn set_last_modified(response: &mut Response, entry: &Entry) {
 }
 
 
+fn default_data_root() -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Ok(value) = env::var("GULUDRIVE_DATA_DIR") {
+        return Ok(PathBuf::from(value));
+    }
+    let executable = env::current_exe()?;
+    let executable = executable.canonicalize()?;
+    executable.parent().map(FsPath::to_path_buf).ok_or_else(|| "Rust service executable has no parent directory".into())
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let addr = env::var("GULUDRIVE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8787".into()).parse()?;
-    let root = PathBuf::from(env::var("GULUDRIVE_DATA_DIR").unwrap_or_else(|_| "data".into()));
+    let root = default_data_root()?;
     let store = Arc::new(Storage::open(root)?);
     store.recover().map_err(|err| err.to_string())?;
     let public_origin = env::var("GULUDRIVE_ORIGIN").ok();
     let security = Arc::new(auth::Security::load(&store).map_err(|err| err.to_string())?);
+    let ready_token = env::var("GULUDRIVE_READY_TOKEN").unwrap_or_default();
     let google = Arc::new(Google::new(Arc::clone(&store), env::var("GULUDRIVE_PROXY").ok().as_deref(), env::var("GULUDRIVE_TEST_ORIGIN").ok().as_deref()).map_err(|err| err.to_string())?);
-    let state = Arc::new(AppState { store, security, google, public_origin });
+    let state = Arc::new(AppState { store, security, google, public_origin, ready_token });
     let app = Router::new()
         .route("/api", any(api_root))
         .route("/api/status", get(status))

@@ -47,10 +47,16 @@ impl Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({
+        let mut response = (self.status, Json(json!({
             "error": self.status.canonical_reason().unwrap_or("Error"),
             "code": self.code,
-        }))).into_response()
+        }))).into_response();
+        let headers = response.headers_mut();
+        headers.insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
+        headers.insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
+        headers.insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
+        headers.insert("x-frame-options", axum::http::HeaderValue::from_static("DENY"));
+        response
     }
 }
 
