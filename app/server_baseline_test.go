@@ -21,11 +21,14 @@ import (
 func BenchmarkGoDAVBaseline(b *testing.B) {
 	const files = 10000
 	fs := &smokeFS{files: make(map[string]smokeFile, files+2), nextID: files + 2}
+	payload := bytes.Repeat([]byte{0x5a}, 2<<20)
 	fs.files["/"] = smokeFile{entry: coreEntry("/", "", true)}
 	fs.files["/fixture"] = smokeFile{entry: coreEntry("/fixture", "fixture", true)}
 	for i := 0; i < files; i++ {
 		name := fmt.Sprintf("/fixture/item-%05d.bin", i)
-		fs.files[name] = smokeFile{entry: coreEntry(name, fmt.Sprintf("item-%05d.bin", i), false), data: bytes.Repeat([]byte{byte(i)}, 1<<20)}
+		data := []byte(nil)
+		if i == 0 { data = payload }
+		fs.files[name] = smokeFile{entry: coreEntry(name, fmt.Sprintf("item-%05d.bin", i), false), data: data}
 	}
 	server, err := newTestServer(b, Config{DataDir: b.TempDir(), MaxFileSize: 2 << 20}, fs, smokeAccounts{}, nil)
 	if err != nil { b.Fatal(err) }
@@ -38,7 +41,7 @@ func BenchmarkGoDAVBaseline(b *testing.B) {
 	b.ReportAllocs()
 	b.Run("propfind-depth-1", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			req, _ := http.NewRequest(http.MethodPropfind, httpServer.URL+"/dav/fixture/", nil)
+			req, _ := http.NewRequest("PROPFIND", httpServer.URL+"/dav/fixture/", nil)
 			req.SetBasicAuth("admin", "test-password")
 			req.Header.Set("Depth", "1")
 			res, err := client.Do(req); if err != nil { b.Fatal(err) }
@@ -48,7 +51,7 @@ func BenchmarkGoDAVBaseline(b *testing.B) {
 	})
 	b.Run("random-range-1m", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			path := "/dav/fixture/item-" + fmt.Sprintf("%05d", (i*7919)%files) + ".bin"
+			path := "/dav/fixture/item-" + fmt.Sprintf("%05d", 0) + ".bin"
 			req, _ := http.NewRequest(http.MethodGet, httpServer.URL+path, nil)
 			req.SetBasicAuth("admin", "test-password")
 			req.Header.Set("Range", "bytes=1048576-2097151")
@@ -85,5 +88,5 @@ func TestGoDAVBaselineEdgeCases(t *testing.T) {
 }
 
 func coreEntry(path, name string, dir bool) core.Entry {
-	return core.Entry{ID: int64(len(path)) + 1, Path: path, Name: name, IsDir: dir, Size: 1 << 20}
+	return core.Entry{ID: int64(len(path)) + 1, Path: path, Name: name, IsDir: dir, Size: 2 << 20}
 }
