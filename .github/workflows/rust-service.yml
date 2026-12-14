@@ -8,7 +8,9 @@ on:
       - 'app/command/rust.go'
       - 'app/command/rust_test.go'
       - 'app/private.go'
+      - 'app/server_baseline_test.go'
       - 'app/rust_service_lock_test.go'
+      - 'internal/store/rust_rollback_test.go'
       - 'web/**'
       - 'scripts/fetch-fonts.sh'
       - 'internal/webui/**'
@@ -19,7 +21,9 @@ on:
       - 'app/command/rust.go'
       - 'app/command/rust_test.go'
       - 'app/private.go'
+      - 'app/server_baseline_test.go'
       - 'app/rust_service_lock_test.go'
+      - 'internal/store/rust_rollback_test.go'
       - 'web/**'
       - 'scripts/fetch-fonts.sh'
       - 'internal/webui/**'
@@ -81,10 +85,47 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      - name: Install WebDAV filesystem client
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: sudo apt-get update && sudo apt-get install -y davfs2
       - name: Protocol smoke test
         run: python ../rust/service/tests/smoke.py
         env:
           GULUDRIVE_SERVICE_BIN: target/release/guludrive-service
+          GULUDRIVE_ROLLBACK_DATA_DIR: ${{ runner.temp }}/rust-rollback-data
+          GULUDRIVE_ROLLBACK_CARRIER_DIR: ${{ runner.temp }}/rust-rollback-carriers
+          GULUDRIVE_DAVFS_MOUNT: '1'
+          GULUDRIVE_PERF_ENTRIES: '10000'
+          GULUDRIVE_PERF_SAMPLES: '100'
+          GULUDRIVE_RUST_DAV_PERF_RAW: ${{ runner.temp }}/rust-dav-perf.csv
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: go.sum
+      - name: Read back Rust-written snapshot with Go store
+        working-directory: ${{ github.workspace }}
+        run: go test ./internal/store -run '^TestRustWrittenDataReadback$' -count=1
+        env:
+          GULUDRIVE_ROLLBACK_DATA_DIR: ${{ runner.temp }}/rust-rollback-data
+          GULUDRIVE_ROLLBACK_CARRIER_DIR: ${{ runner.temp }}/rust-rollback-carriers
+      - name: Go DAV benchmark on the same runner
+        working-directory: ${{ github.workspace }}
+        run: go test ./app -run '^$' -bench '^BenchmarkGoDAVBaseline/propfind-10000-complete-xml-samples$' -benchtime=100x -count=1 -timeout=15m
+        env:
+          GULUDRIVE_DAV_PERF_RAW: ${{ runner.temp }}/go-dav-perf.csv
+      - name: Summarize Go and Rust DAV performance samples
+        working-directory: ${{ github.workspace }}
+        run: python rust/service/tests/perf_summary.py "${RUNNER_TEMP}/go-dav-perf.csv" "${RUNNER_TEMP}/rust-dav-perf.csv" "${RUNNER_TEMP}/dav-performance-summary.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dav-performance-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/go-dav-perf.csv
+            ${{ runner.temp }}/rust-dav-perf.csv
+            ${{ runner.temp }}/dav-performance-summary.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload Rust service artifact
         uses: actions/upload-artifact@v4
         with:
@@ -92,6 +133,7 @@ jobs:
           path: rust/target/release/guludrive-service
           if-no-files-found: error
           retention-days: 7
+
 
   windows-lock-interop:
     needs: web

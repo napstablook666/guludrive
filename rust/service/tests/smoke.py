@@ -1,7 +1,10 @@
 import base64
+import csv
+import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -11,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -123,10 +127,13 @@ class GoogleFixture(BaseHTTPRequestHandler):
             self.reply(200, download_response(origin, remote_id))
             return
         if self.path == "/upload":
-            self.reply(200, headers={"X-GUploader-UploadID": "fixture-upload"})
+            self.server.upload_counter = getattr(self.server, "upload_counter", 0) + 1
+            self.server.current_upload_id = f"smoke-upload-{self.server.upload_counter}"
+            self.reply(200, headers={"X-GUploader-UploadID": self.server.current_upload_id})
             return
         if self.path == "/commit":
-            self.reply(200, field(1, field(3, field(1, b"uploaded-object"))))
+            remote_id = f"uploaded-object-{self.server.upload_counter}".encode()
+            self.reply(200, field(1, field(3, field(1, remote_id))))
             return
         if self.path == "/create-album":
             self.reply(200, field(1, field(1, b"fixture-created-album")))
@@ -138,11 +145,17 @@ class GoogleFixture(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         parsed = urllib.parse.urlsplit(self.path)
-        if parsed.path != "/upload" or urllib.parse.parse_qs(parsed.query).get("upload_id") != ["fixture-upload"]:
+        if parsed.path != "/upload" or urllib.parse.parse_qs(parsed.query).get("upload_id") != [self.server.current_upload_id]:
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", "0"))
-        self.server.remote_carriers["uploaded-object"] = self.rfile.read(length)
+        carrier = self.rfile.read(length)
+        remote_id = f"uploaded-object-{self.server.upload_counter}"
+        self.server.remote_carriers[remote_id] = carrier
+        carrier_dir = getattr(self.server, "carrier_dir", "")
+        if carrier_dir:
+            Path(carrier_dir).mkdir(parents=True, exist_ok=True)
+            (Path(carrier_dir) / remote_id).write_bytes(carrier)
         body = integer_field(1, 2) + field(2, b"finalized")
         self.reply(200, body)
 
@@ -281,6 +294,19 @@ def make_fixture(root):
             "INSERT INTO entries(id,parent,name,dir,object,size,mtime,content_type) VALUES(?,?,?,?,?,?,?,?)",
             (3, 2, "fixture.txt", 0, 1, len(PAYLOAD), now, "text/plain"),
         )
+        benchmark_entries = int(os.environ.get("GULUDRIVE_PERF_ENTRIES", "0"))
+        if benchmark_entries:
+            db.execute(
+                "INSERT INTO entries(id,parent,name,dir,mtime,content_type) VALUES(?,?,?,?,?,?)",
+                (4, 2, "benchmark", 1, now, ""),
+            )
+            db.executemany(
+                "INSERT INTO entries(id,parent,name,dir,size,mtime,content_type) VALUES(?,?,?,?,?,?,?)",
+                (
+                    (5 + index, 4, f"item-{index:05d}.bin", 0, 2 << 20, now, "application/octet-stream")
+                    for index in range(benchmark_entries)
+                ),
+            )
 
 def request(url, method="GET", data=None, headers=None):
     request = urllib.request.Request(url, method=method, data=data, headers=headers or {})
@@ -308,6 +334,111 @@ def wait_ready(base, process):
     raise RuntimeError("Rust service did not become ready")
 
 
+def benchmark_dav_listing(base, headers):
+    samples = int(os.environ.get("GULUDRIVE_PERF_SAMPLES", "0"))
+    if samples <= 0:
+        return
+    expected_entries = int(os.environ.get("GULUDRIVE_PERF_ENTRIES", "10000")) + 1
+    output_path = os.environ.get("GULUDRIVE_RUST_DAV_PERF_RAW")
+    output = open(output_path, "w", newline="", encoding="utf-8") if output_path else None
+    writer = csv.writer(output) if output else None
+    if writer:
+        writer.writerow(["implementation", "iteration", "elapsed_ns", "response_bytes", "entries", "status"])
+def benchmark_dav_listing(base, headers):
+    samples = int(os.environ.get("GULUDRIVE_PERF_SAMPLES", "0"))
+    if samples <= 0:
+        return
+    expected_entries = int(os.environ.get("GULUDRIVE_PERF_ENTRIES", "10000")) + 1
+    output_path = os.environ.get("GULUDRIVE_RUST_DAV_PERF_RAW")
+    output = open(output_path, "w", newline="", encoding="utf-8") if output_path else None
+    writer = csv.writer(output) if output else None
+    if writer:
+        writer.writerow(["implementation", "iteration", "elapsed_ns", "response_bytes", "entries", "status"])
+    errors = []
+    parsed = urllib.parse.urlsplit(base)
+    try:
+        for iteration in range(samples):
+            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=30)
+            try:
+                started = time.perf_counter_ns()
+                connection.request(
+                    "PROPFIND",
+                    "/dav/bucket/benchmark/",
+                    headers={**headers, "Depth": "1"},
+                )
+                response = connection.getresponse()
+                body = response.read()
+                status = response.status
+                elapsed = time.perf_counter_ns() - started
+            finally:
+                connection.close()
+            document = ET.fromstring(body)
+            entry_count = sum(element.tag.endswith("}response") for element in document.iter())
+            if status != 207 or entry_count != expected_entries:
+                errors.append((iteration, status, entry_count))
+            if writer:
+                writer.writerow(["rust", iteration, elapsed, len(body), entry_count, status])
+    finally:
+        if output:
+            output.close()
+    if errors:
+        raise AssertionError(f"Rust DAV benchmark had invalid responses: {errors[:3]}")
+    print(f"Rust DAV PROPFIND {samples} samples, {expected_entries} entries: all responses valid")
+
+def exercise_dav_mount(base, root, preserve_data, dav_headers):
+    if os.environ.get("GULUDRIVE_DAVFS_MOUNT") != "1":
+        return
+    bucket = Path(root) / "davfs-mount"
+    secrets = Path(root) / "davfs-secrets"
+    bucket.mkdir()
+    secrets.write_text(f"{base}/dav/ {USERNAME} {PASSWORD}\n", encoding="utf-8")
+    secrets.chmod(0o600)
+    mounted = False
+    try:
+        result = subprocess.run(
+            [
+                "sudo",
+                "mount",
+                "-t",
+                "davfs",
+                "-o",
+                f"secrets={secrets},use_locks=0,uid={os.getuid()},gid={os.getgid()},file_mode=0600,dir_mode=0700",
+                f"{base}/dav/",
+                str(bucket),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("could not mount Rust DAV service with davfs2")
+        mounted = True
+        remote = bucket / "bucket"
+        source = remote / "mount-source.txt"
+        target = remote / "mount-created.txt"
+        source.write_text("mounted-write-readback", encoding="utf-8")
+        source.rename(target)
+        if target.read_text(encoding="utf-8") != "mounted-write-readback":
+            raise AssertionError("DAV-mounted file readback mismatch")
+        with request(base + "/dav/bucket/mount-created.txt", headers=dav_headers) as response:
+            if response.read() != b"mounted-write-readback":
+                raise AssertionError("DAV-mounted upload was not readable through the service")
+        if not preserve_data:
+            target.unlink()
+    finally:
+        if mounted:
+            result = subprocess.run(
+                ["sudo", "umount", str(bucket)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                raise RuntimeError("could not unmount Rust DAV test mount")
+        shutil.rmtree(bucket)
+        secrets.unlink(missing_ok=True)
+
+
 binary = Path(os.environ["GULUDRIVE_SERVICE_BIN"]).resolve()
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
@@ -320,6 +451,14 @@ fixture_server.remote_carriers = {
 threading.Thread(target=fixture_server.serve_forever, daemon=True).start()
 mock_origin = f"http://127.0.0.1:{fixture_server.server_address[1]}"
 
+fixture_server.carrier_dir = os.environ.get("GULUDRIVE_ROLLBACK_CARRIER_DIR") or os.environ.get("GULUDRIVE_CARRIER_DIR", "")
+if fixture_server.carrier_dir:
+    carrier_dir = Path(fixture_server.carrier_dir)
+    carrier_dir.mkdir(parents=True, exist_ok=True)
+    for remote_id, carrier in fixture_server.remote_carriers.items():
+        (carrier_dir / remote_id).write_bytes(carrier)
+
+rollback_data_dir = os.environ.get("GULUDRIVE_ROLLBACK_DATA_DIR", "")
 with tempfile.TemporaryDirectory() as data_dir:
     root = Path(data_dir)
     make_fixture(root)
@@ -329,6 +468,7 @@ with tempfile.TemporaryDirectory() as data_dir:
         GULUDRIVE_DATA_DIR=data_dir,
         GULUDRIVE_READY_TOKEN=READY_TOKEN,
         GULUDRIVE_TEST_ORIGIN=mock_origin,
+        GULUDRIVE_ROLLBACK_CARRIER_DIR=fixture_server.carrier_dir,
     )
     server = subprocess.Popen([str(binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     base = f"http://127.0.0.1:{port}"
@@ -358,7 +498,7 @@ with tempfile.TemporaryDirectory() as data_dir:
         with request(base + "/api/files?path=%2Fbucket", headers={"Cookie": cookie}) as response:
             listing = json.loads(response.read())
             assert listing["entry"]["name"] == "bucket"
-            assert listing["entries"][0]["name"] == "fixture.txt"
+            assert any(entry["name"] == "fixture.txt" for entry in listing["entries"])
         with request(base + "/api/file?path=%2Fbucket%2Ffixture.txt", headers={"Cookie": cookie}) as response:
             assert response.read() == PAYLOAD
         with request(base + "/api/file?path=%2Fbucket%2Ffixture.txt", headers={"Cookie": cookie, "Range": "bytes=2-4"}) as response:
@@ -426,17 +566,27 @@ with tempfile.TemporaryDirectory() as data_dir:
             assert response.status == 201
         with request(base + "/api/file?path=%2Fbucket%2Fuploaded.txt", headers={"Cookie": cookie}) as response:
             assert response.read() == upload
-        with request(base + "/dav/bucket/uploaded.txt", method="DELETE", headers=dav_headers) as response:
-            assert response.status == 204
-        try:
-            request(base + "/api/file?path=%2Fbucket%2Fuploaded.txt", headers={"Cookie": cookie})
-        except urllib.error.HTTPError as error:
-            assert error.code == 404
-        else:
-            raise AssertionError("deleted upload must not remain readable")
+        if not rollback_data_dir:
+            with request(base + "/dav/bucket/uploaded.txt", method="DELETE", headers=dav_headers) as response:
+                assert response.status == 204
+            try:
+                request(base + "/api/file?path=%2Fbucket%2Fuploaded.txt", headers={"Cookie": cookie})
+            except urllib.error.HTTPError as error:
+                assert error.code == 404
+            else:
+                raise AssertionError("deleted upload must not remain readable")
+        benchmark_dav_listing(base, dav_headers)
+        exercise_dav_mount(base, root, bool(rollback_data_dir), dav_headers)
     finally:
         server.terminate()
         server.wait(timeout=10)
+        if rollback_data_dir:
+            destination = Path(rollback_data_dir)
+            destination.mkdir(parents=True, exist_ok=True)
+            for name in ("store.db", "store.db-wal", "store.db-shm"):
+                source = root / name
+                if source.exists():
+                    shutil.copy2(source, destination / name)
 
 fixture_server.shutdown()
 fixture_server.server_close()
