@@ -105,6 +105,10 @@ async fn dav(State(state): State<Arc<AppState>>, method: Method, headers: Header
         _ => response(StatusCode::METHOD_NOT_ALLOWED, "method not supported\n"),
     }
 }
+async fn dav_root(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, body: Body) -> Response {
+    dav(State(state), method, headers, Path(String::new()), body).await
+}
+
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -114,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env::var("GULUDRIVE_DATA_DIR").unwrap_or_else(|_| "data".into()));
     fs::create_dir_all(&root).await?;
     let state = Arc::new(AppState { root: Arc::new(root), auth_secret, allowed_host: format!("{}:{}", addr.ip(), addr.port()), allowed_origin: env::var("GULUDRIVE_ORIGIN").ok() });
-    let app = Router::new().route("/api", get(status)).route("/api/status", get(status)).route("/dav", any(dav)).route("/dav/{*path}", any(dav)).with_state(state).layer(TraceLayer::new_for_http());
+    let app = Router::new().route("/api", get(status)).route("/api/status", get(status)).route("/dav", any(dav_root)).route("/dav/{*path}", any(dav)).with_state(state).layer(TraceLayer::new_for_http());
     let listener = TcpListener::bind(addr).await?;
     eprintln!("GuluDrive Rust service listening on http://{addr}");
     axum::serve(listener, app).await?;
