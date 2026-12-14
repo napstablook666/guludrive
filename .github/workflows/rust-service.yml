@@ -31,3 +31,11 @@ jobs:
         run: cargo test --workspace --all-targets
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release -p guludrive-service
+      - name: Upload Rust service artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: guludrive-service-${{ runner.os }}-${{ github.sha }}
+          path: rust/target/release/guludrive-service
+          if-no-files-found: error
