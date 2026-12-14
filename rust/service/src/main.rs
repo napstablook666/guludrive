@@ -821,6 +821,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/api/status", get(status))
         .route("/api/{*path}", any(api_dispatch))
         .route("/dav", any(dav::handle))
+        .route("/dav/", any(dav::handle))
         .route("/dav/{*path}", any(dav::handle))
         .fallback(web::fallback)
         .with_state(state)
