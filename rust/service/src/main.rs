@@ -1,4 +1,6 @@
 mod auth;
+mod dav;
+mod file;
 mod error;
 mod google;
 mod model;
@@ -363,123 +365,9 @@ async fn dav_root(State(state): State<Arc<AppState>>, method: Method, headers: H
     dav(State(state), method, headers, Path(String::new()), body).await
 }
 
-fn dav_path(raw: &str) -> Result<String> {
-    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8().map_err(|_| Error::invalid())?;
-    let path = if decoded.is_empty() { "/".to_owned() } else { format!("/{decoded}") };
-    let path = path.trim_end_matches('/');
-    normalize_path(if path.is_empty() { "/" } else { path })
-}
-
-fn destination_path(headers: &HeaderMap) -> Result<String> {
-    let value = headers.get("destination").and_then(|v| v.to_str().ok()).ok_or_else(Error::invalid)?;
-    let url = Url::parse(value).map_err(|_| Error::invalid())?;
-    if url.query().is_some() || url.fragment().is_some() || url.username() != "" || url.password().is_some() { return Err(Error::invalid()); }
-    let path = percent_encoding::percent_decode_str(url.path()).decode_utf8().map_err(|_| Error::invalid())?;
-    if path == "/dav" || path == "/dav/" { return Ok("/".into()); }
-    normalize_path(path.strip_prefix("/dav/").map(|v| format!("/{v}")).ok_or_else(Error::invalid)?)
-}
-
-async fn propfind(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
-    let depth = match headers.get("depth").and_then(|v| v.to_str().ok()) {
-        Some("0") => 0,
-        Some("infinity") => 64,
-        Some("1") | None => 1,
-        Some(_) => return error(Error::invalid()),
-    };
-    let entries = match state.store.walk(path, depth) { Ok(entries) => entries, Err(err) => return error(err) };
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
-    for entry in entries {
-        let href = dav_href(&entry.path, entry.is_dir);
-        let resource = if entry.is_dir { "<D:collection/>" } else { "" };
-        xml.push_str(&format!("<D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:getcontentlength>{}</D:getcontentlength><D:getetag>{}</D:getetag><D:getcontenttype>{}</D:getcontenttype><D:resourcetype>{}</D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>", xml_escape(&href), xml_escape(&entry.name), entry.size, xml_escape(&entry.etag()), xml_escape(&entry.content_type), resource));
-    }
-    xml.push_str("</D:multistatus>");
-    (StatusCode::MULTI_STATUS, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml).into_response()
-}
-
-fn dav_href(path: &str, directory: bool) -> String {
-    let mut href = String::from("/dav/");
-    href.push_str(&path.trim_start_matches('/').split('/').filter(|segment| !segment.is_empty()).map(|segment| percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("/"));
-    if directory && !href.ends_with('/') { href.push('/'); }
-    href
-}
-
-fn xml_escape(value: &str) -> String { value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;") }
 
 async fn file_response(state: &AppState, path: &str, method: Method, headers: HeaderMap) -> Response {
-    let node = match state.store.lookup(path) { Ok(node) => node, Err(err) => return error(err) };
-    if node.entry.is_dir { return error(Error::conflict()); }
-    let manifest = match state.store.manifest(&node) { Ok(manifest) => manifest, Err(err) => return error(err) };
-    let kind = manifest.carrier_kind();
-    if kind.is_empty() { return error(Error::corrupt()); }
-    let range = if kind == "mp4" { None } else { match requested_range(&headers, node.entry.size, &node.entry.etag()) { Ok(range) => range, Err(err) => return error(err) } };
-    let (start, end) = range.unwrap_or((0, node.entry.size));
-    let length = end.saturating_sub(start);
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
-    set_file_headers(&mut response, &node.entry, length, kind, range);
-    if method == Method::HEAD || length == 0 { return response; }
-    let segments = match segments(&manifest, start, end) { Ok(segments) => segments, Err(err) => return error(err) };
-    let google = state.google.clone();
-    let (tx, rx) = mpsc::channel(4);
-    tokio::spawn(async move { stream_segments(google, segments, tx).await; });
-    *response.body_mut() = Body::from_stream(ReceiverStream::new(rx));
-    response
-}
-
-fn requested_range(headers: &HeaderMap, total: i64, etag: &str) -> Result<Option<(i64, i64)>> {
-    let Some(value) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else { return Ok(None); };
-    if let Some(if_range) = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
-        if if_range != etag { return Ok(None); }
-    }
-    if total <= 0 || !value.starts_with("bytes=") { return Err(Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable")); }
-    let value = value.trim_start_matches("bytes=");
-    if value.contains(',') { return Err(Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable")); }
-    let (left, right) = value.split_once('-').ok_or_else(|| Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable"))?;
-    let start = if left.is_empty() {
-        let suffix: i64 = right.parse().map_err(|_| Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable"))?;
-        if suffix <= 0 { return Err(Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable")); }
-        total.saturating_sub(suffix)
-    } else { left.parse().map_err(|_| Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable"))? };
-    let end = if right.is_empty() { total - 1 } else { right.parse::<i64>().map_err(|_| Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable"))?.min(total - 1) };
-    if start < 0 || start >= total || end < start { return Err(Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable")); }
-    Ok(Some((start, end + 1)))
-}
-
-fn set_file_headers(response: &mut Response, entry: &Entry, length: i64, kind: &str, range: Option<(i64, i64)>) {
-    response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_str(&length.to_string()).unwrap());
-    response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&entry.etag()).unwrap());
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(if entry.content_type.is_empty() { "application/octet-stream" } else { entry.content_type.as_str() }).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")));
-    response.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static(if kind == "mp4" { "none" } else { "bytes" }));
-    if let Some((start, end)) = range { response.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{}/{total}", end - 1, total = entry.size)).unwrap()); }
-    set_last_modified(response, entry);
-}
-
-fn segments(manifest: &Manifest, start: i64, end: i64) -> Result<Vec<(RemoteObject, i64, i64)>> {
-    let mut result = Vec::new();
-    for part in &manifest.parts {
-        let part_start = part.plan.offset;
-        let part_end = part_start.checked_add(part.plan.length).ok_or_else(Error::corrupt)?;
-        let from = start.max(part_start);
-        let to = end.min(part_end);
-        if from >= to { continue; }
-        result.push((part.remote.clone(), part.carrier.payload_offset + from - part_start, to - from));
-    }
-    if result.is_empty() && start != end { return Err(Error::corrupt()); }
-    Ok(result)
-}
-
-async fn stream_segments(google: Arc<Google>, segments: Vec<(RemoteObject, i64, i64)>, tx: mpsc::Sender<std::result::Result<bytes::Bytes, std::io::Error>>) {
-    for (remote, offset, length) in segments {
-        let mut response: RemoteResponse = match google.open_range(&remote, offset, length).await { Ok(response) => response, Err(err) => { let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await; return; } };
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => if tx.send(Ok(chunk)).await.is_err() { return; },
-                Ok(None) => break,
-                Err(err) => { let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await; return; }
-            }
-        }
-    }
+    file::response(state, path, method, headers, false).await
 }
 
 async fn upload_file(state: &AppState, path: &str, headers: &HeaderMap, body: Body) -> Result<(Entry, bool)> {
