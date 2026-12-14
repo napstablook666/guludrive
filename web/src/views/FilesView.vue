@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ChevronRight, Copy, FolderOpen, Move, Pencil, Plus, Search, Trash2, Upload, X } from '@lucide/vue'
+import { ChevronRight, Copy, Download, Eye, FolderOpen, Move, Pencil, Plus, Search, Trash2, Upload, X } from '@lucide/vue'
 import BaseDialog from '../components/BaseDialog.vue'
 import CopyField from '../components/CopyField.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -38,6 +38,21 @@ const downloadLinks = ref<DownloadLinkText | null>(null)
 const picker = ref<HTMLInputElement>()
 const currentPath = computed(() => route.value.path)
 const entries = computed(() => listing.value?.entries ?? [])
+const fileURL = (entry: Entry): string => '/api/file?' + new URLSearchParams({ path: entry.path }).toString()
+function preview(entry: Entry): void {
+  if (entry.isDir) return
+  window.open(fileURL(entry), '_blank', 'noopener,noreferrer')
+}
+function download(entry: Entry): void {
+  if (entry.isDir) return
+  const anchor = document.createElement('a')
+  anchor.href = fileURL(entry)
+  anchor.download = entry.name
+  anchor.rel = 'noopener'
+  document.body.append(anchor)
+  anchor.click()
+  anchor.remove()
+}
 const selectedEntries = computed(() =>
   entries.value
     .filter((entry) => selected.value.has(entry.path))
@@ -410,7 +425,27 @@ onBeforeUnmount(() => {
           {{ t('open') }}
         </button>
         <button
-          v-else
+          v-if="!single.isDir"
+          type="button"
+          class="button tonal"
+          :disabled="busy"
+          @click="preview(single)"
+        >
+          <Eye :size="20" aria-hidden="true" />
+          {{ t('preview') }}
+        </button>
+        <button
+          v-if="!single.isDir"
+          type="button"
+          class="button tonal"
+          :disabled="busy"
+          @click="download(single)"
+        >
+          <Download :size="20" aria-hidden="true" />
+          {{ t('download') }}
+        </button>
+        <button
+          v-if="!single.isDir"
           type="button"
           class="button tonal"
           :disabled="busy"
