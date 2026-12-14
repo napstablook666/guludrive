@@ -1,44 +1,61 @@
-use axum::{extract::State, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{any, get}, Router};
+use axum::{extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::{any, get}, Router};
 use std::{env, net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
-struct AppState { require_auth: bool }
-
-async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let auth = if state.require_auth { "required" } else { "loopback" };
-    (StatusCode::OK, [("content-type", "application/json")], format!(r#"{{"version":"rust-service-0.1.0","auth":"{auth}","read_path":"shared"}}"#))
+struct AppState {
+    auth_secret: Option<String>,
+    allowed_host: String,
+    allowed_origin: Option<String>,
 }
 
-async fn root(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(response) = check_request(&state, &headers, false) { return response; }
-    (StatusCode::OK, "GuluDrive Rust service\n")
+fn error(status: StatusCode, message: &'static str) -> Response {
+    (status, message).into_response()
 }
 
-async fn dav(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(response) = check_request(&state, &headers, true) { return response; }
-    (StatusCode::NOT_IMPLEMENTED, [("content-type", "application/xml")], "<?xml version=\"1.0\"?><error>filesystem backend pending</error>")
-}
-
-fn check_request(state: &AppState, headers: &HeaderMap, write: bool) -> Result<(), (StatusCode, &'static str)> {
-    if state.require_auth && headers.get("authorization").is_none() { return Err((StatusCode::UNAUTHORIZED, "authentication required\n")); }
-    if write && headers.get("origin").is_some() && headers.get("host").is_none() { return Err((StatusCode::BAD_REQUEST, "invalid host\n")); }
+fn check_request(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(expected) = &state.auth_secret {
+        let supplied = headers.get("authorization").and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if supplied != Some(expected.as_str()) { return Err(error(StatusCode::UNAUTHORIZED, "authentication required\n")); }
+    }
+    match headers.get("host").and_then(|v| v.to_str().ok()) {
+        Some(host) if host.eq_ignore_ascii_case(&state.allowed_host) => {},
+        Some(_) => return Err(error(StatusCode::MISDIRECTED_REQUEST, "invalid host\n")),
+        None => return Err(error(StatusCode::BAD_REQUEST, "host required\n")),
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if !state.allowed_origin.as_deref().is_some_and(|allowed| origin.eq_ignore_ascii_case(allowed)) {
+            return Err(error(StatusCode::FORBIDDEN, "origin not allowed\n"));
+        }
+    }
     Ok(())
+}
+
+async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_request(&state, &headers) { return response; }
+    (StatusCode::OK, [("content-type", "application/json")], r#"{"version":"rust-service-0.2.0","service":"rust","dav":"pending"}"#).into_response()
+}
+
+async fn dav(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_request(&state, &headers) { return response; }
+    (StatusCode::NOT_IMPLEMENTED, [("content-type", "application/xml")], "<?xml version=\"1.0\"?><error>filesystem backend pending</error>").into_response()
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listen = env::var("GULUDRIVE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8787".into());
     let addr: SocketAddr = listen.parse()?;
-    let require_auth = env::var("GULUDRIVE_PASSWORD").map(|v| !v.is_empty()).unwrap_or(false)
-        || !addr.ip().is_loopback();
-    if !addr.ip().is_loopback() && !require_auth { return Err("non-loopback service requires GULUDRIVE_PASSWORD".into()); }
-    let state = Arc::new(AppState { require_auth });
+    let auth_secret = env::var("GULUDRIVE_PASSWORD").ok().filter(|value| !value.is_empty());
+    if !addr.ip().is_loopback() && auth_secret.is_none() {
+        return Err("non-loopback service requires GULUDRIVE_PASSWORD".into());
+    }
+    let allowed_host = format!("{}:{}", addr.ip(), addr.port());
+    let state = Arc::new(AppState { auth_secret, allowed_host, allowed_origin: env::var("GULUDRIVE_ORIGIN").ok() });
     let app = Router::new()
         .route("/api", get(status))
         .route("/api/status", get(status))
-        .route("/", get(root))
         .route("/dav", any(dav))
         .route("/dav/{*path}", any(dav))
         .with_state(state)
