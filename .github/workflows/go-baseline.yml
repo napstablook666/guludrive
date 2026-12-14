@@ -3,14 +3,12 @@ name: Go WebDAV baseline
 on:
   workflow_dispatch:
     inputs:
-      benchtime:
-        description: Benchmark duration per sample
-        required: false
-        default: 1s
       count:
-        description: Benchmark repetitions
+        description: Number of samples per workload (minimum 100 for acceptance)
         required: false
-        default: "5"
+        default: "100"
+        type: choice
+        options: ["100", "200", "500"]
 
 permissions:
   contents: read
@@ -18,17 +16,30 @@ permissions:
 jobs:
   baseline:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       GOTOOLCHAIN: go1.27.3
       GOWORK: off
       CGO_ENABLED: '0'
+      GULUDRIVE_BASELINE_RAW: baseline-results/random-read.csv
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.3'
           cache-dependency-path: go.sum
+      - name: Fetch licensed Web fonts
+        run: bash scripts/fetch-fonts.sh
+      - name: Build embedded Web assets
+        run: |
+          cd web
+          npm ci
+          npm run build
       - name: Record runner and Go version
         run: |
           mkdir -p baseline-results
@@ -36,16 +47,21 @@ jobs:
           uname -a | tee -a baseline-results/environment.txt
           lscpu | tee -a baseline-results/environment.txt
           free -h | tee -a baseline-results/environment.txt
-      - name: Protocol and edge-case contract
+          git rev-parse HEAD | tee baseline-results/commit.txt
+      - name: Go protocol and edge-case contract
         run: go test ./app ./internal/store -count=1 -run 'Test(SessionAndBasicDAV|GoDAVBaselineEdgeCases|.*Cancel.*|.*Range.*|.*Upload.*|.*Move.*)'
-      - name: Go reference benchmark
+      - name: Go WebDAV baseline
+        shell: bash
+        env:
+          BASELINE_COUNT: ${{ inputs.count || '100' }}
         run: |
+          set -euo pipefail
+          mkdir -p baseline-results
+          printf 'sample,iteration,path,range_start,first_byte_ns,remaining_body_ns,bytes,status\n' > "$GULUDRIVE_BASELINE_RAW"
           go test ./app -run '^$' -bench '^BenchmarkGoDAVBaseline/' \
-            -benchtime=${{ inputs.benchtime || '1s' }} \
-            -count=${{ inputs.count || '5' }} -benchmem \
+            -benchtime=1x -count="$BASELINE_COUNT" -benchmem 2>&1 \
             | tee baseline-results/go-benchmark.txt
-      - name: Upload baseline results
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: go-webdav-baseline-${{ github.run_id }}
           path: baseline-results
