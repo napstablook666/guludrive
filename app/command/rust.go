@@ -162,7 +162,14 @@ func waitRustReady(ctx context.Context, url, token string, done <-chan struct{})
 			default:
 			}
 		}
-		resp, err := client.Get(url)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err == nil && token != "" {
+			request.Header.Set("X-GuluDrive-Ready", token)
+		}
+		var resp *http.Response
+		if err == nil {
+			resp, err = client.Do(request)
+		}
 		if err == nil {
 			var probe struct {
 				ReadyToken string `json:"readyToken"`

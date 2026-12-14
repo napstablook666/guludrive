@@ -108,7 +108,7 @@ impl Google {
         if url.scheme() != "https" || url.port_or_known_default() != Some(443) { return false; }
         let Some(host) = url.host_str() else { return false; };
         host == "googleusercontent.com" || host.ends_with(".googleusercontent.com")
-            || host == "ggpht.com" || host.ends_with(".ggpht.com") || host == "photos.google.com"
+            || host == "photosdata-pa.googleapis.com" || host == "ggpht.com" || host.ends_with(".ggpht.com") || host == "photos.google.com"
     }
 
     async fn download_url(&self, object: &RemoteObject) -> Result<Url> {
@@ -235,4 +235,26 @@ async fn control_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
         raw.extend_from_slice(&chunk);
     }
     Ok(raw)
+
+
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn content_redirect_policy_is_host_allowlisted() {
+        let directory = tempdir().unwrap();
+        let store = Arc::new(Storage::open(directory.path().to_path_buf()).unwrap());
+        let google = Google::new(store, None, Some("http://127.0.0.1:1234/")).unwrap();
+
+        assert!(google.allowed_content(&Url::parse("https://photosdata-pa.googleapis.com/object").unwrap()));
+        assert!(google.allowed_content(&Url::parse("https://lh3.googleusercontent.com/object").unwrap()));
+        assert!(google.allowed_content(&Url::parse("http://127.0.0.1:1234/object").unwrap()));
+        assert!(!google.allowed_content(&Url::parse("https://evil.example/object").unwrap()));
+        assert!(!google.allowed_content(&Url::parse("http://photosdata-pa.googleapis.com/object").unwrap()));
+    }
 }
