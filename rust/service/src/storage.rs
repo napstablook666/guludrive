@@ -161,7 +161,8 @@ impl Storage {
     }
 
     pub(crate) fn lookup(&self, path: &str) -> Result<Node> {
-        lookup_in(&self.connection()?, &normalize_path(path)?)
+        let connection = self.connection()?;
+        lookup_in(&connection, &normalize_path(path)?)
     }
 
     pub(crate) fn list(&self, path: &str) -> Result<Listing> {
@@ -230,7 +231,8 @@ impl Storage {
     }
 
     pub(crate) fn setting(&self, key: &str) -> Result<Option<String>> {
-        setting_in(&self.connection()?, key)
+        let connection = self.connection()?;
+        setting_in(&connection, key)
     }
 
     pub(crate) fn save_settings(&self, values: &[(&str, &str)]) -> Result<()> {

@@ -36,7 +36,7 @@ use crate::{
     auth::{origin_gate, random_id},
     error::{Error, Result},
     google::Google,
-    model::{Carrier, Entry, Manifest, ObjectPart, PartPlan, RemoteObject, UploadPolicy},
+    model::{Carrier, Entry, Manifest, ObjectPart, PartPlan, UploadPolicy},
     storage::{Storage, normalize_path},
 };
 
@@ -322,7 +322,7 @@ async fn api_dispatch(
     };
     let _ = secure;
 
-    match (path, method) {
+    match (path, method.clone()) {
         ("admin", Method::GET) => match state.security.username() {
             Ok(username) => json(StatusCode::OK, &serde_json::json!({"username": username})),
             Err(err) => error(err),
@@ -465,7 +465,7 @@ async fn api_dispatch(
                 Ok(path) => path,
                 Err(err) => return error(err),
             };
-            file::response(&state, &path, method, headers, false).await
+            file::response(&state, &path, method.clone(), headers, false).await
         }
         ("copy", Method::POST) | ("move", Method::POST) => {
             if let Err(err) = json_content_type(&headers) {

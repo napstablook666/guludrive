@@ -118,11 +118,11 @@ async fn dispatch(
                 Some(_) => return Err(Error::invalid()),
             };
             let depth = depth(headers)?;
-            let recursive = method == Method::MOVE || depth != 0;
+            let recursive = method.as_str() == "MOVE" || depth != 0;
             let (entry, created) = state.store.transfer(
                 &path,
                 &destination,
-                method == Method::MOVE,
+                method.as_str() == "MOVE",
                 overwrite,
                 recursive,
                 headers,
