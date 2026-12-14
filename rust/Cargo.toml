@@ -1,0 +1,3 @@
+[workspace]
+members = ["i18n-rs", "service"]
+resolver = "2"
