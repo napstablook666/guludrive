@@ -48,7 +48,10 @@ impl Reader {
             if chunk.is_empty() {
                 continue;
             }
-            let count = chunk.len().min(self.remaining as usize);
+            if chunk.len() as i64 > self.remaining {
+                return Err(Error::new(StatusCode::BAD_GATEWAY, "remote_range_mismatch"));
+            }
+            let count = chunk.len();
             self.remaining -= count as i64;
             return Ok(Some(chunk.slice(..count)));
         }
@@ -276,4 +279,37 @@ fn set_headers(
 
 fn unix_seconds(date: SystemTime) -> i64 {
     date.duration_since(SystemTime::UNIX_EPOCH).map(|value| value.as_secs() as i64).unwrap_or(-1)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn part(index: usize, offset: i64, length: i64, payload_offset: i64, id: &str) -> crate::model::ObjectPart {
+        crate::model::ObjectPart {
+            plan: crate::model::PartPlan { index, offset, length, kind: "bmp".into(), budget: 150_000_000 },
+            carrier: crate::model::Carrier { format: "guludrive-bmp-v2".into(), sha1: String::new(), size: payload_offset + length, payload_offset, payload_size: length },
+            remote: RemoteObject { id: id.into(), account_id: "account".into(), dedup_key: String::new(), sha1: String::new(), size: payload_offset + length },
+            upload_state: "confirmed".into(),
+            album_state: "attached".into(),
+            trash_state: String::new(),
+        }
+    }
+
+    #[test]
+    fn maps_a_logical_range_across_carriers() {
+        let manifest = Manifest {
+            version: 1,
+            logical_size: 7,
+            policy: crate::model::UploadPolicy { format: "bmp".into(), part_size: 150_000_000 },
+            parts: vec![part(0, 0, 4, 86, "first"), part(1, 4, 3, 120, "second")],
+            album_states: BTreeMap::new(),
+        };
+        let result = segments(&manifest, 2, 6).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!((result[0].1, result[0].2), (88, 2));
+        assert_eq!((result[1].1, result[1].2), (120, 2));
+    }
 }

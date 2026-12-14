@@ -533,3 +533,42 @@ pub(crate) fn check_conditions(node: Option<&Node>, headers: &HeaderMap) -> Resu
     }
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn normalizes_paths_like_go() {
+        assert_eq!(normalize_path("/a//./b/").unwrap(), "/a/b");
+        assert_eq!(normalize_path("////").unwrap(), "/");
+        assert!(normalize_path("a/b").is_err());
+        assert!(normalize_path("/a/../b").is_err());
+        assert!(normalize_path("/a\\b").is_err());
+    }
+
+    #[test]
+    fn recovery_marks_interrupted_jobs_without_replaying_remote_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Storage::open(directory.path().to_path_buf()).unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO jobs(id,kind,path,state,created,updated) VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["receiving-job", "write", "/receiving", "receiving", 0, 0],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO jobs(id,kind,path,state,created,updated) VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["uploading-job", "write", "/uploading", "uploading", 0, 0],
+            ).unwrap();
+        }
+        store.recover().unwrap();
+        let connection = store.connection.lock().unwrap();
+        let receiving: String = connection.query_row("SELECT state FROM jobs WHERE id='receiving-job'", [], |row| row.get(0)).unwrap();
+        let uploading: String = connection.query_row("SELECT state FROM jobs WHERE id='uploading-job'", [], |row| row.get(0)).unwrap();
+        assert_eq!(receiving, "aborted");
+        assert_eq!(uploading, "uncertain");
+    }
+}

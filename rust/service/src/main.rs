@@ -6,17 +6,18 @@ mod google;
 mod model;
 mod storage;
 mod wire;
+mod web;
 
 use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+
     response::{IntoResponse, Response},
     routing::{any, get},
     Router,
 };
 use futures_util::StreamExt;
-use reqwest::Response as RemoteResponse;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
@@ -24,17 +25,14 @@ use std::{
     env,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+
 };
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
 };
-use tokio_stream::wrappers::ReceiverStream;
 use tower_http::trace::TraceLayer;
-use url::Url;
 
 use crate::{
     auth::{origin_gate, random_id},
@@ -294,7 +292,7 @@ async fn api_dispatch(
         }
         ("file", Method::GET) | ("file", Method::HEAD) => {
             let path = match query_path(&query) { Ok(path) => path, Err(err) => return error(err) };
-            file_response(&state, &path, method, headers).await
+            file::response(&state, &path, method, headers, false).await
         }
         ("copy", Method::POST) | ("move", Method::POST) => {
             if let Err(err) = json_content_type(&headers) { return error(err); }
@@ -324,51 +322,6 @@ fn query_path(query: &HashMap<String, String>) -> Result<String> {
     normalize_path(value)
 }
 
-async fn dav(
-    State(state): State<Arc<AppState>>,
-    method: Method,
-    headers: HeaderMap,
-    Path(raw_path): Path<String>,
-    body: Body,
-) -> Response {
-    if let Err(err) = origin_gate(&headers, state.public_origin.as_deref(), &method, false) { return error(err); }
-    if let Err(err) = state.security.basic(&headers).await { return error(err); }
-    if headers.get_all("if").iter().next().is_some() { return error(Error::unsupported("dav_if_header")); }
-    if method == Method::OPTIONS {
-        return (StatusCode::OK, [("DAV", "1, 3"), ("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, COPY, MOVE")]).into_response();
-    }
-    let path = match dav_path(&raw_path) { Ok(path) => path, Err(err) => return error(err) };
-    match method.as_str() {
-        "GET" | "HEAD" => file_response(&state, &path, method, headers).await,
-        "PROPFIND" => propfind(&state, &path, &headers).await,
-        "PUT" => match upload_file(&state, &path, &headers, body).await { Ok((entry, created)) => { let status = if created { StatusCode::CREATED } else { StatusCode::NO_CONTENT }; let mut response = status.into_response(); response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&entry.etag()).unwrap()); response }, Err(err) => error(err) },
-        "DELETE" => match state.store.remove(&path, &headers) { Ok(()) => StatusCode::NO_CONTENT.into_response(), Err(err) => error(err) },
-        "MKCOL" => {
-            if limited_body(body, MAX_JSON).await.is_ok_and(|raw| !raw.is_empty()) { return error(Error::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "mkcol_body_not_supported")); }
-            match state.store.mkdir(&path) { Ok(entry) => { let mut response = StatusCode::CREATED.into_response(); response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&entry.etag()).unwrap()); response }, Err(err) => error(err) }
-        }
-        "COPY" | "MOVE" => {
-            let destination = match destination_path(&headers) { Ok(path) => path, Err(err) => return error(err) };
-            let overwrite = headers.get("overwrite").and_then(|v| v.to_str().ok()).map(|v| !v.eq_ignore_ascii_case("F")).unwrap_or(true);
-            let recursive = headers.get("depth").and_then(|v| v.to_str().ok()).is_none_or(|v| v != "0");
-            match state.store.transfer(&path, &destination, method == Method::MOVE, overwrite, recursive, &headers) { Ok((entry, created)) => { let status = if created { StatusCode::CREATED } else { StatusCode::NO_CONTENT }; let mut response = status.into_response(); response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&entry.etag()).unwrap()); response }, Err(err) => error(err) }
-        }
-        _ => {
-            let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
-            response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, COPY, MOVE"));
-            response
-        }
-    }
-}
-
-async fn dav_root(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, body: Body) -> Response {
-    dav(State(state), method, headers, Path(String::new()), body).await
-}
-
-
-async fn file_response(state: &AppState, path: &str, method: Method, headers: HeaderMap) -> Response {
-    file::response(state, path, method, headers, false).await
-}
 
 async fn upload_file(state: &AppState, path: &str, headers: &HeaderMap, body: Body) -> Result<(Entry, bool)> {
     let settings = state.store.upload_settings()?;
@@ -460,12 +413,6 @@ async fn build_bmp(raw_path: &FsPath, carrier_path: &FsPath, payload_size: i64) 
     Ok(Carrier { format: "guludrive-bmp-v2".into(), sha1: auth::hex(&digest.finalize()), size: carrier_size, payload_offset: BMP_PAYLOAD_OFFSET, payload_size })
 }
 
-fn set_last_modified(response: &mut Response, entry: &Entry) {
-    if let Ok(seconds) = u64::try_from(entry.mod_time.timestamp()) {
-        let date = httpdate::fmt_http_date(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
-        if let Ok(value) = HeaderValue::from_str(&date) { response.headers_mut().insert(header::LAST_MODIFIED, value); }
-    }
-}
 
 
 fn default_data_root() -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
@@ -489,11 +436,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let google = Arc::new(Google::new(Arc::clone(&store), env::var("GULUDRIVE_PROXY").ok().as_deref(), env::var("GULUDRIVE_TEST_ORIGIN").ok().as_deref()).map_err(|err| err.to_string())?);
     let state = Arc::new(AppState { store, security, google, public_origin, ready_token });
     let app = Router::new()
+        .route("/", get(web::index))
+        .route("/assets/{*path}", get(web::asset))
         .route("/api", any(api_root))
         .route("/api/status", get(status))
         .route("/api/{*path}", any(api_dispatch))
-        .route("/dav", any(dav_root))
-        .route("/dav/{*path}", any(dav))
+        .route("/dav", any(dav::handle))
+        .route("/dav/{*path}", any(dav::handle))
+        .fallback(web::fallback)
         .with_state(state)
         .layer(TraceLayer::new_for_http());
     let listener = TcpListener::bind(addr).await?;

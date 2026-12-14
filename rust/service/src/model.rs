@@ -204,4 +204,40 @@ pub(crate) fn timestamp(nanos: i64) -> Result<DateTime<Utc>> {
         .ok_or_else(Error::corrupt)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn valid_manifest() -> Manifest {
+        Manifest {
+            version: 1,
+            logical_size: 4,
+            policy: UploadPolicy { format: "bmp".into(), part_size: 150_000_000 },
+            parts: vec![ObjectPart {
+                plan: PartPlan { index: 0, offset: 0, length: 4, kind: "bmp".into(), budget: 150_000_000 },
+                carrier: Carrier { format: "guludrive-bmp-v2".into(), sha1: String::new(), size: 100, payload_offset: 86, payload_size: 4 },
+                remote: RemoteObject { id: "remote".into(), account_id: "account".into(), dedup_key: String::new(), sha1: String::new(), size: 100 },
+                upload_state: "confirmed".into(),
+                album_state: "attached".into(),
+                trash_state: String::new(),
+            }],
+            album_states: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn accepts_a_complete_read_manifest() {
+        assert!(valid_manifest().validate_read("account").is_ok());
+    }
+
+    #[test]
+    fn rejects_carrier_padding_overhead() {
+        let mut manifest = valid_manifest();
+        manifest.parts[0].carrier.size = manifest.parts[0].carrier.payload_size + (1 << 20) + 1;
+        manifest.parts[0].remote.size = manifest.parts[0].carrier.size;
+        assert!(manifest.validate_read("account").is_err());
+    }
+}
+
 pub(crate) fn now() -> i64 { Utc::now().timestamp_nanos_opt().expect("current time fits SQLite nanoseconds") }
