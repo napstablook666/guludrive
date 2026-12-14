@@ -38,15 +38,16 @@ const downloadLinks = ref<DownloadLinkText | null>(null)
 const picker = ref<HTMLInputElement>()
 const currentPath = computed(() => route.value.path)
 const entries = computed(() => listing.value?.entries ?? [])
-const fileURL = (entry: Entry): string => '/api/file?' + new URLSearchParams({ path: entry.path }).toString()
+const fileURL = (entry: Entry, disposition: 'inline' | 'attachment' = 'inline'): string =>
+  '/api/file?' + new URLSearchParams({ path: entry.path, disposition }).toString()
 function preview(entry: Entry): void {
   if (entry.isDir) return
-  window.open(fileURL(entry), '_blank', 'noopener,noreferrer')
+  window.open(fileURL(entry, 'inline'), '_blank', 'noopener,noreferrer')
 }
 function download(entry: Entry): void {
   if (entry.isDir) return
   const anchor = document.createElement('a')
-  anchor.href = fileURL(entry)
+  anchor.href = fileURL(entry, 'attachment')
   anchor.download = entry.name
   anchor.rel = 'noopener'
   document.body.append(anchor)
