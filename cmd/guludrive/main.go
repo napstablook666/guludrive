@@ -10,7 +10,7 @@ import (
 )
 
 func main() {
-	if err := command.Run(os.Args[1:], app.Version, nil); err != nil {
+	if err := command.RunRust(os.Args[1:], app.Version, nil); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}

@@ -20,7 +20,7 @@ func main() {
 }
 
 func run(args []string) error {
-	return command.Run(args, app.Version, func(ctx context.Context, serverURL string) error {
+	return command.RunRust(args, app.Version, func(ctx context.Context, serverURL string) error {
 		return workspace.Run(workspace.Options{ServerURL: serverURL, Context: ctx})
 	})
 }
