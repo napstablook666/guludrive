@@ -33,6 +33,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --release -p guludrive-service
+      - name: Protocol smoke test
+        run: python ../rust/service/tests/smoke.py
+        env:
+          GULUDRIVE_SERVICE_BIN: target/release/guludrive-service
       - name: Upload Rust service artifact
         uses: actions/upload-artifact@v4
         with:

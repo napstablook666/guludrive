@@ -7,7 +7,7 @@ use axum::{
     Router,
 };
 use std::{env, net::SocketAddr, path::{Path as FsPath, PathBuf}, sync::Arc};
-use tokio::{fs, io::{AsyncReadExt, AsyncSeekExt}, net::TcpListener};
+use tokio::{fs, io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt}, net::TcpListener};
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
@@ -41,74 +41,129 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
 fn safe_path(root: &FsPath, encoded: &str) -> Option<PathBuf> {
     let mut result = root.to_path_buf();
     for part in encoded.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains('\\') { continue; }
+        if part == ".." || part.contains('\\') { return None; }
+        if part.is_empty() || part == "." { continue; }
         result.push(part);
     }
     Some(result)
 }
 
-async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(r) = authorize(&state, &headers) { return r; }
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")],
-        r#"{"version":"rust-service-0.3.0","service":"rust","dav":"ready","preview":"shared-file-reader"}"#).into_response()
+fn xml_escape(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-async fn propfind(path: PathBuf) -> Response {
+async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = authorize(&state, &headers) { return r; }
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], r#"{"version":"rust-service-0.4.0","service":"rust","dav":"ready"}"#).into_response()
+}
+
+async fn propfind(path: PathBuf, depth: Option<&str>, root: &FsPath) -> Response {
     let meta = match fs::metadata(&path).await { Ok(m) => m, Err(_) => return response(StatusCode::NOT_FOUND, "not found\n") };
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let size = if meta.is_file() { meta.len().to_string() } else { "0".into() };
-    let xml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:getcontentlength>{}</D:getcontentlength><D:resourcetype>{}</D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>", name, name, size, if meta.is_dir() { "<D:collection/>" } else { "" });
+    let mut entries = vec![(path.clone(), meta)];
+    if entries[0].1.is_dir() && depth != Some("0") {
+        let mut dir = match fs::read_dir(&path).await { Ok(d) => d, Err(_) => return response(StatusCode::FORBIDDEN, "directory unreadable\n") };
+        loop {
+            match dir.next_entry().await {
+                Ok(Some(entry)) => if let Ok(meta) = entry.metadata().await { entries.push((entry.path(), meta)); },
+                Ok(None) => break,
+                Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "directory read failed\n"),
+            }
+        }
+    }
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
+    for (entry_path, meta) in entries {
+        let relative = entry_path.strip_prefix(root).unwrap_or(&entry_path).to_string_lossy().replace('\\', "/");
+        let href_path = relative.split('/').filter(|s| !s.is_empty()).map(|s| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("/");
+        let href = format!("/dav/{}{}", href_path, if meta.is_dir() { "/" } else { "" });
+        let name = entry_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        xml.push_str(&format!("<D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:getcontentlength>{}</D:getcontentlength><D:resourcetype>{}</D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>", xml_escape(&href), xml_escape(name), if meta.is_file() { meta.len() } else { 0 }, if meta.is_dir() { "<D:collection/>" } else { "" }));
+    }
+    xml.push_str("</D:multistatus>");
     (StatusCode::MULTI_STATUS, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml).into_response()
 }
 
 async fn file_response(path: PathBuf, method: Method, headers: HeaderMap) -> Response {
     let meta = match fs::metadata(&path).await { Ok(m) if m.is_file() => m, _ => return response(StatusCode::NOT_FOUND, "not found\n") };
     let total = meta.len();
-    let (start, end) = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        Some(value) if value.starts_with("bytes=") => {
-            let raw = value.trim_start_matches("bytes=").split(',').next().unwrap_or("");
-            let mut parts = raw.split('-');
-            let a = parts.next().and_then(|v| v.parse::<u64>().ok());
-            let b = parts.next().and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
-            match (a, b) { (Some(a), Some(b)) if a <= b && a < total => (a, b.min(total - 1)), (Some(a), None) if a < total => (a, total - 1), _ => return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{total}"))], "").into_response() }
+    let mut start = 0u64;
+    let mut end = total.saturating_sub(1);
+    let mut partial = false;
+    if let Some(value) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).filter(|v| v.starts_with("bytes=")) {
+        if headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()).is_none_or(|tag| tag == format!("\"{}-{}\"", meta.len(), meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0))) {
+            let mut parts = value.trim_start_matches("bytes=").split('-');
+            let left = parts.next().unwrap_or("");
+            let right = parts.next().unwrap_or("");
+            if left.is_empty() {
+                let suffix = right.parse::<u64>().unwrap_or(0);
+                if suffix == 0 || total == 0 { return range_error(total); }
+                start = total.saturating_sub(suffix);
+            } else {
+                start = match left.parse::<u64>() { Ok(v) => v, Err(_) => return range_error(total) };
+                if !right.is_empty() { end = match right.parse::<u64>() { Ok(v) if v >= start => v.min(total.saturating_sub(1)), _ => return range_error(total) }; }
+            }
+            if start >= total { return range_error(total); }
+            partial = true;
         }
-        _ => (0, total.saturating_sub(1)),
-    };
-    let length = end.saturating_sub(start).saturating_add(1);
-    let mut file = match fs::File::open(&path).await { Ok(f) => f, Err(_) => return response(StatusCode::NOT_FOUND, "not found\n") };
-    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return response(StatusCode::INTERNAL_SERVER_ERROR, "seek failed\n"); }
-    let mut data = vec![0; length as usize];
-    if file.read_exact(&mut data).await.is_err() { return response(StatusCode::INTERNAL_SERVER_ERROR, "read failed\n"); }
-    let mut out = Response::new(if method == Method::HEAD { Body::empty() } else { Body::from(data) });
-    *out.status_mut() = if start == 0 && end + 1 == total { StatusCode::OK } else { StatusCode::PARTIAL_CONTENT };
+    }
+    let length = if total == 0 { 0 } else { end.saturating_sub(start).saturating_add(1) };
+    let mut out = Response::new(Body::empty());
+    *out.status_mut() = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     out.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_str(&length.to_string()).unwrap());
     out.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if start != 0 || end + 1 != total { out.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap()); }
-    out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    if partial { out.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap()); }
+    let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(mime.as_ref()).unwrap());
+    if method == Method::HEAD || length == 0 { return out; }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+    let file_path = path.clone();
+    tokio::spawn(async move {
+        let mut file = match fs::File::open(file_path).await { Ok(f) => f, Err(e) => { let _ = tx.send(Err(e)).await; return; } };
+        if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await { let _ = tx.send(Err(e)).await; return; }
+        let mut remaining = length;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let limit = buf.len().min(remaining as usize);
+            match file.read(&mut buf[..limit]).await {
+                Ok(0) => break,
+                Ok(n) => { remaining -= n as u64; if tx.send(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() { break; } },
+                Err(e) => { let _ = tx.send(Err(e)).await; break; },
+            }
+        }
+    });
+    *out.body_mut() = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     out
 }
+
+fn range_error(total: u64) -> Response { (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{total}"))], "").into_response() }
 
 async fn dav(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, Path(path): Path<String>, body: Body) -> Response {
     if let Err(r) = authorize(&state, &headers) { return r; }
     let Some(target) = safe_path(&state.root, &path) else { return response(StatusCode::BAD_REQUEST, "invalid path\n") };
-    if method.as_str() == "PROPFIND" { return propfind(target).await; }
-    match method {
-        Method::GET | Method::HEAD => file_response(target, method, headers).await,
-
-        Method::PUT => {
-            let temp = target.with_extension("guludrive-uploading");
-            if let Some(parent) = temp.parent() { let _ = fs::create_dir_all(parent).await; }
-            let bytes = match axum::body::to_bytes(body, 256 * 1024 * 1024).await { Ok(b) => b, Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, "upload too large\n") };
-            if fs::write(&temp, bytes).await.is_err() || fs::rename(&temp, &target).await.is_err() { let _ = fs::remove_file(&temp).await; return response(StatusCode::INTERNAL_SERVER_ERROR, "commit failed\n"); }
-            StatusCode::CREATED.into_response()
+    if method.as_str() == "PROPFIND" { return propfind(target, headers.get("depth").and_then(|v| v.to_str().ok()), &state.root).await; }
+    if method == Method::GET || method == Method::HEAD { return file_response(target, method, headers).await; }
+    if method != Method::PUT { return response(StatusCode::METHOD_NOT_ALLOWED, "method not supported\n"); }
+    let parent = target.parent().unwrap_or(&state.root);
+    if fs::create_dir_all(parent).await.is_err() { return response(StatusCode::INTERNAL_SERVER_ERROR, "directory creation failed\n"); }
+    let temp = match tempfile::NamedTempFile::new_in(parent) { Ok(t) => t, Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "temporary file creation failed\n") };
+    let temp_path = temp.path().to_path_buf();
+    let reopened = match temp.reopen() { Ok(file) => file, Err(_) => return response(StatusCode::INTERNAL_SERVER_ERROR, "temporary file opening failed\n") };
+    let mut file = fs::File::from_std(reopened);
+    let mut stream = body.into_data_stream();
+    use futures_util::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => if file.write_all(&chunk).await.is_err() { drop(file); let _ = fs::remove_file(&temp_path).await; return response(StatusCode::INTERNAL_SERVER_ERROR, "upload write failed\n"); },
+            Err(_) => { drop(file); let _ = fs::remove_file(&temp_path).await; return response(StatusCode::BAD_REQUEST, "upload interrupted\n"); }
         }
-        _ => response(StatusCode::METHOD_NOT_ALLOWED, "method not supported\n"),
     }
-}
-async fn dav_root(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, body: Body) -> Response {
-    dav(State(state), method, headers, Path(String::new()), body).await
+    if file.sync_all().await.is_err() { drop(file); let _ = fs::remove_file(&temp_path).await; return response(StatusCode::INTERNAL_SERVER_ERROR, "upload sync failed\n"); }
+    drop(file);
+    if fs::rename(&temp_path, &target).await.is_err() { let _ = fs::remove_file(&temp_path).await; return response(StatusCode::INTERNAL_SERVER_ERROR, "commit failed\n"); }
+    drop(temp);
+    StatusCode::CREATED.into_response()
 }
 
+async fn dav_root(State(state): State<Arc<AppState>>, method: Method, headers: HeaderMap, body: Body) -> Response { dav(State(state), method, headers, Path(String::new()), body).await }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -118,9 +173,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env::var("GULUDRIVE_DATA_DIR").unwrap_or_else(|_| "data".into()));
     fs::create_dir_all(&root).await?;
     let state = Arc::new(AppState { root: Arc::new(root), auth_secret, allowed_host: format!("{}:{}", addr.ip(), addr.port()), allowed_origin: env::var("GULUDRIVE_ORIGIN").ok() });
-    let app = Router::new().route("/api", get(status)).route("/api/status", get(status)).route("/dav", any(dav_root)).route("/dav/{*path}", any(dav)).with_state(state).layer(TraceLayer::new_for_http());
+    let app = Router::new().route("/api", get(status)).route("/api/status", get(status)).route("/api/file", any(preview)).route("/dav", any(dav_root)).route("/dav/{*path}", any(dav)).with_state(state).layer(TraceLayer::new_for_http());
     let listener = TcpListener::bind(addr).await?;
     eprintln!("GuluDrive Rust service listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn preview(State(state): State<Arc<AppState>>, headers: HeaderMap, method: Method, axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String,String>>) -> Response {
+    if let Err(r) = authorize(&state, &headers) { return r; }
+    let path = query.get("path").map(String::as_str).unwrap_or("");
+    let Some(target) = safe_path(&state.root, path) else { return response(StatusCode::BAD_REQUEST, "invalid path\n") };
+    file_response(target, method, headers).await
 }
