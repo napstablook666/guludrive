@@ -696,9 +696,8 @@ async fn upload_file_inner(
     let entry = state
         .store
         .publish(&intent, object, &manifest)
-        .map_err(|err| {
+        .inspect_err(|_err| {
             let _ = state.store.job_state(operation, "uncertain");
-            err
         })?;
     Ok((entry, intent.existing.is_none()))
 }

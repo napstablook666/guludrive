@@ -576,6 +576,7 @@ impl Storage {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn seal_job(
         &self,
         intent: &WriteIntent,

@@ -259,6 +259,12 @@ pub(crate) fn timestamp(nanos: i64) -> Result<DateTime<Utc>> {
     .ok_or_else(Error::corrupt)
 }
 
+pub(crate) fn now() -> i64 {
+    Utc::now()
+        .timestamp_nanos_opt()
+        .expect("current time fits SQLite nanoseconds")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,10 +320,4 @@ mod tests {
         manifest.parts[0].remote.size = manifest.parts[0].carrier.size;
         assert!(manifest.validate_read("account").is_err());
     }
-}
-
-pub(crate) fn now() -> i64 {
-    Utc::now()
-        .timestamp_nanos_opt()
-        .expect("current time fits SQLite nanoseconds")
 }
