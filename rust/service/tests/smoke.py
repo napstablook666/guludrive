@@ -384,24 +384,44 @@ def benchmark_dav_listing(base, headers):
         raise AssertionError(f"Rust DAV benchmark had invalid responses: {errors[:3]}")
     print(f"Rust DAV PROPFIND {samples} samples, {expected_entries} entries: all responses valid")
 
-def exercise_dav_mount(base, root, preserve_data, dav_headers):
+def exercise_dav_mount(base, preserve_data, dav_headers):
     if os.environ.get("GULUDRIVE_DAVFS_MOUNT") != "1":
         return
-    bucket = Path(root) / "davfs-mount"
-    secrets = Path(root) / "davfs-secrets"
-    bucket.mkdir()
+    # conf= is a mount option; secrets/use_locks are davfs2 config directives.
+    # Passing the latter to -o silently ignores them and prompts on an empty
+    # stdin, where davfs2's user_input() aborts. Keep the client outside the
+    # service's private data root so its unprivileged daemon can reach it.
+    work = Path(tempfile.mkdtemp(prefix="guludrive-davfs-"))
+    work.chmod(0o755)
+    bucket = work / "mount"
+    secrets = work / "secrets"
+    config = work / "davfs2.conf"
+    bucket.mkdir(mode=0o755)
     secrets.write_text(f"{base}/dav/ {USERNAME} {PASSWORD}\n", encoding="utf-8")
     secrets.chmod(0o600)
+    config.write_text(
+        f"secrets {secrets}\nask_auth 0\nuse_locks 0\ndelay_upload 0\n",
+        encoding="utf-8",
+    )
     mounted = False
     try:
+        subprocess.run(
+            ["sudo", "-n", "chown", "0:0", str(secrets)],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         result = subprocess.run(
             [
-                "sudo", "-n", "mount.davfs", "-v",
+                "sudo", "-n", "mount.davfs",
                 "-o",
-                f"secrets={secrets},use_locks=0,uid={os.getuid()},gid={os.getgid()},file_mode=0600,dir_mode=0700",
+                f"conf={config},uid={os.getuid()},gid={os.getgid()},file_mode=0600,dir_mode=0700",
                 f"{base}/dav/",
                 str(bucket),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=60,
@@ -409,6 +429,8 @@ def exercise_dav_mount(base, root, preserve_data, dav_headers):
         if result.returncode != 0:
             raise RuntimeError(f"could not mount Rust DAV service with davfs2 (exit {result.returncode}): {result.stderr.strip() or result.stdout.strip()}")
         mounted = True
+        if not os.path.ismount(bucket):
+            raise AssertionError("davfs2 exited successfully without mounting a filesystem")
         remote = bucket / "bucket"
         source = remote / "mount-source.txt"
         target = remote / "mount-created.txt"
@@ -416,23 +438,32 @@ def exercise_dav_mount(base, root, preserve_data, dav_headers):
         source.rename(target)
         if target.read_text(encoding="utf-8") != "mounted-write-readback":
             raise AssertionError("DAV-mounted file readback mismatch")
-        with request(base + "/dav/bucket/mount-created.txt", headers=dav_headers) as response:
-            if response.read() != b"mounted-write-readback":
-                raise AssertionError("DAV-mounted upload was not readable through the service")
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with request(base + "/dav/bucket/mount-created.txt", headers=dav_headers) as response:
+                    if response.read() != b"mounted-write-readback":
+                        raise AssertionError("DAV-mounted upload was not readable through the service")
+                break
+            except urllib.error.HTTPError as error:
+                if error.code != 404 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
         if not preserve_data:
             target.unlink()
+        print("davfs2 filesystem mounted: write, rename and local/remote readback passed")
     finally:
         if mounted:
             result = subprocess.run(
-                ["sudo", "umount", str(bucket)],
+                ["sudo", "-n", "umount", str(bucket)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
             if result.returncode != 0:
-                raise RuntimeError("could not unmount Rust DAV test mount")
-        shutil.rmtree(bucket)
-        secrets.unlink(missing_ok=True)
+                raise RuntimeError(f"could not unmount Rust DAV test mount: {result.stderr.strip()}")
+        shutil.rmtree(work)
 
 
 binary = Path(os.environ["GULUDRIVE_SERVICE_BIN"]).resolve()
@@ -575,7 +606,7 @@ with data_context as data_dir:
             else:
                 raise AssertionError("deleted upload must not remain readable")
         benchmark_dav_listing(base, dav_headers)
-        exercise_dav_mount(base, root, bool(rollback_data_dir), dav_headers)
+        exercise_dav_mount(base, bool(rollback_data_dir), dav_headers)
     finally:
         server.terminate()
         server.wait(timeout=10)
