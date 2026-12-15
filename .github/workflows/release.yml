@@ -72,14 +72,6 @@ jobs:
             target: aarch64-pc-windows-msvc
             platform: windows-arm64
             extension: '.exe'
-          - runner: macos-latest
-            target: x86_64-apple-darwin
-            platform: darwin-amd64
-            extension: ''
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-            platform: darwin-arm64
-            extension: ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -110,8 +102,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  macos-sidecars:
+    needs: frontend
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-bundle
+          path: internal/webui/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+          key: sidecars-darwin
+      - name: Build macOS Rust sidecars
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --release --manifest-path rust/Cargo.toml --target "$target" -p guludrive-service
+          done
+          cp rust/target/x86_64-apple-darwin/release/guludrive-service \
+            dist/guludrive-service-darwin-amd64
+          cp rust/target/aarch64-apple-darwin/release/guludrive-service \
+            dist/guludrive-service-darwin-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-sidecar-darwin-amd64
+          path: dist/guludrive-service-darwin-amd64
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-sidecar-darwin-arm64
+          path: dist/guludrive-service-darwin-arm64
+          if-no-files-found: error
+          retention-days: 7
+
   backend:
-    needs: [frontend, rust-sidecars]
+    needs: [frontend, rust-sidecars, macos-sidecars]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
