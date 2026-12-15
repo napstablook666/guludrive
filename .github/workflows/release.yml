@@ -104,8 +104,12 @@ jobs:
 
   macos-sidecars:
     needs: frontend
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
+    container: ghcr.io/rust-cross/cargo-zigbuild:0.25
     timeout-minutes: 90
+    env:
+      SDKROOT: /opt/MacOSX11.3.sdk
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -118,14 +122,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
-          key: sidecars-darwin
+          key: sidecars-darwin-zig
       - name: Build macOS Rust sidecars
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           for target in x86_64-apple-darwin aarch64-apple-darwin; do
-            cargo build --release --manifest-path rust/Cargo.toml --target "$target" -p guludrive-service
+            cargo zigbuild --release --manifest-path rust/Cargo.toml --target "$target" -p guludrive-service
           done
           cp rust/target/x86_64-apple-darwin/release/guludrive-service \
             dist/guludrive-service-darwin-amd64
@@ -143,7 +147,6 @@ jobs:
           path: dist/guludrive-service-darwin-arm64
           if-no-files-found: error
           retention-days: 7
-
   backend:
     needs: [frontend, rust-sidecars, macos-sidecars]
     runs-on: ubuntu-latest
