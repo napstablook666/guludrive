@@ -22,6 +22,11 @@
 
 默认 **http://127.0.0.1:8787/**，API 为 `/api`，WebDAV 为 `/dav`
 
+
+## Android
+
+已 root 的 Android arm64 手机可以直接运行 `guludrive-no-ui-linux-arm64`。release 工作流会额外打包 `guludrive-android-arm64-<版本>.zip`（内含 `dnsfix`、启动/停止脚本和说明），用 MT 管理器以 root 执行 `start.sh` 启动，手机浏览器管理、外部播放器走 WebDAV 播放。详见 [docs/android.md](docs/android.md)。
+
 ## 上传
 
 小文件始终使用单个 BMP，大文件在设置中选择载体：
