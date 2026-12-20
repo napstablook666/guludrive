@@ -13,3 +13,7 @@ store.db-*
 # carries only the notice and the original license text.
 /assets/fonts/*.ttf
 /assets/fonts/*.woff2
+
+# Python bytecode
+__pycache__/
+*.pyc
