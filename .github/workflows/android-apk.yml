@@ -46,6 +46,7 @@ jobs:
             gradle --no-daemon -p . connectedDebugAndroidTest
             test_status=$?
             mkdir -p ../android-test-results
+            adb exec-out screencap -p > ../android-test-results/after-instrumentation.png 2>/dev/null || true
             adb shell am start -W -n com.guludrive.android.debug/.MainActivity >/dev/null 2>&1
             adb exec-out screencap -p > ../android-test-results/connection-screen.png 2>/dev/null
             adb logcat -d -t 5000 > ../android-test-results/logcat.txt 2>/dev/null

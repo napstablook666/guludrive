@@ -4,7 +4,7 @@
 
 ## 云端构建与测试
 
-`.github/workflows/android-apk.yml` 在 GitHub-hosted Ubuntu runner 上运行 JVM 单元测试、Android lint、debug APK/仪器测试 APK 构建，并启动一个 API 35 x86_64 模拟器执行 Compose UI 语义测试。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。成功时下载 `guludrive-android-debug-<commit>` artifact；构建、lint 和仪器测试报告及模拟器日志/截图保留 7 天。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。仪器测试包含 Compose 连接页语义检查，以及 MockWebServer 上的 Cookie 登录、目录 Entry、ETag 条件写冲突、HEAD/If-Range/206 seek 与媒体请求 401 清会话；这些 fixture 不替代真实 GulUDrive 服务和实际 Media3 解码验收。当前仍需对同候选 APK 做真实服务登录、文件管理、播放器首帧/暂停/拖动、BMP Range 与 MP4 顺序路径测试。
+`.github/workflows/android-apk.yml` 在 GitHub-hosted Ubuntu runner 上运行 JVM 单元测试、Android lint、debug APK/仪器测试 APK 构建，并启动一个 API 35 x86_64 模拟器执行 Compose UI 语义测试。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。成功时下载 `guludrive-android-debug-<commit>` artifact；构建、lint 和仪器测试报告及模拟器日志/截图保留 7 天。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。仪器测试会安装同候选 APK，覆盖连接页语义、MockWebServer 上的 Cookie 登录/目录浏览/文本预览，以及真实 Activity 创建 Media3 播放器并检查认证 HEAD、Range/If-Range/206 请求；fixture 仍不替代真实 GulUDrive 服务、有效媒体解码和真实 BMP/MP4 端到端验收。工作流同时保留连接页和仪器测试结束后的模拟器截图、logcat 与报告。
 
 客户端测试禁止在本机运行；所有 Gradle 构建、lint、单元测试和 Android 模拟器测试均由上述云端工作流执行。
 

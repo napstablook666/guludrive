@@ -180,7 +180,7 @@ class ApiClient(address: String, private val onUnauthorized: (ApiClient) -> Unit
         val request = Request.Builder().url(url).header("Range", "bytes=0-0").header("If-Range", head.etag).build()
         execute(request).use { response ->
             val contentRange = response.header("Content-Range").orEmpty()
-            val exactRange = Regex("^bytes 0-0/[1-9][0-9]*$").matches(contentRange)
+            val exactRange = contentRange == "bytes 0-0/${head.length}"
             val etagMatches = response.header("ETag") == head.etag
             RangeInfo(head, response.code == 206 && exactRange && etagMatches)
         }

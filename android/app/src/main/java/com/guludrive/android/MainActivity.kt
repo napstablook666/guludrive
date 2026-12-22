@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -149,9 +150,9 @@ class MainActivity : ComponentActivity() {
             }
             if (!loggedIn) {
                 Spacer(Modifier.height(18.dp))
-                OutlinedTextField(address, { address = it }, label = { Text("服务地址") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(address, { address = it }, label = { Text("服务地址") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("serviceAddress"))
+                OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("username"))
+                OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().testTag("password"))
                 Button(enabled = !busy, onClick = {
                     busy = true
                     lifecycleScope.launch {
@@ -163,13 +164,13 @@ class MainActivity : ComponentActivity() {
                             } else { setupClient = c; setupUser = username; setupPassword = password; setupConfirmPassword = ""; setupPending = true }
                         } catch (e: Exception) { message = e.message ?: "连接失败" } finally { busy = false }
                     }
-                }, modifier = Modifier.fillMaxWidth()) { Text(if (busy) "连接中…" else "连接并登录") }
+                }, modifier = Modifier.fillMaxWidth().testTag("connectButton")) { Text(if (busy) "连接中…" else "连接并登录") }
                 message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Text("首次使用会先显示服务端初始化确认；会话 Cookie 只保存在内存中。", style = MaterialTheme.typography.bodySmall)
             } else if (playerEntry != null) PlayerScreen(playerEntry!!)
             else if (preview != null) PreviewScreen(preview!!, previewText, context)
             else {
-                Text(if (currentPath == "/") "所有桶" else currentPath, style = MaterialTheme.typography.titleMedium, modifier = Modifier.clickable { action = "goto"; input = currentPath })
+                Text(if (currentPath == "/") "所有桶" else currentPath, style = MaterialTheme.typography.titleMedium, modifier = Modifier.testTag("currentDirectory").clickable { action = "goto"; input = currentPath })
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(filter, { filter = it }, label = { Text("搜索当前目录") }, singleLine = true, modifier = Modifier.weight(1f))
                     TextButton(onClick = { sortByName = !sortByName }) { Text(if (sortByName) "名称↑" else "时间↓") }
