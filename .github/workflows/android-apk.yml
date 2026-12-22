@@ -1,0 +1,70 @@
+name: Android APK validation
+
+on:
+  push:
+    branches: [main, master, 'kettu/**']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Unit tests, lint and debug APK
+        run: |
+          cd android
+          gradle --no-daemon -p . testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+      - name: Install and instrument on one API 35 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            cd android
+            gradle --no-daemon -p . connectedDebugAndroidTest
+            mkdir -p ../android-test-results
+            adb shell am start -W -n com.guludrive.android.debug/.MainActivity
+            adb exec-out screencap -p > ../android-test-results/emulator.png
+            adb logcat -d -t 3000 > ../android-test-results/logcat.txt
+      - name: Capture test reports and emulator screenshot
+        if: always()
+        run: |
+          mkdir -p android-test-results
+          cp -R android/app/build/reports android-test-results/ 2>/dev/null || true
+          cp -R android/app/build/outputs/androidTest-results android-test-results/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guludrive-android-debug-${{ github.sha }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guludrive-android-test-reports-${{ github.run_id }}
+          path: android-test-results/
+          if-no-files-found: warn
+          retention-days: 7
