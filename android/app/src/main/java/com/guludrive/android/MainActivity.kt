@@ -65,6 +65,8 @@ class MainActivity : ComponentActivity() {
     private var moveGeneration = 0L
     private var entries by mutableStateOf<List<Entry>>(emptyList())
     private var loading by mutableStateOf(false)
+    private var busy by mutableStateOf(false)
+    private var uploadProgress by mutableStateOf<Pair<Long, Long>?>(null)
     private var message by mutableStateOf<String?>(null)
     private var selected by mutableStateOf<Entry?>(null)
     private var preview by mutableStateOf<Entry?>(null)
@@ -102,6 +104,9 @@ class MainActivity : ComponentActivity() {
             itemJob?.cancel(); pageJob?.cancel()
             api = null; loggedIn = false; entries = emptyList(); selected = null; currentPath = "/"; pendingPlayback = null
             action = null; setupPending = false
+            operationJob?.cancel(); movePickerJob?.cancel()
+            pageGeneration++; itemGeneration++; moveGeneration++
+            busy = false; loading = false; uploadProgress = null
             preview = null; previewText = null; previewBytes = null
             message = "登录已失效，请重新登录"
         }
@@ -129,8 +134,6 @@ class MainActivity : ComponentActivity() {
         var password by remember { mutableStateOf("") }
         var filter by remember { mutableStateOf("") }
         var sortMode by remember { mutableIntStateOf(0) }
-        var busy by remember { mutableStateOf(false) }
-        var uploadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
         var setupClient by remember { mutableStateOf<ApiClient?>(null) }
         var setupUser by remember { mutableStateOf("") }
         var setupPassword by remember { mutableStateOf("") }
@@ -301,6 +304,7 @@ class MainActivity : ComponentActivity() {
                         if (api !== c || operationPage != pageGeneration || operationItem != itemGeneration) return@launch
                         val failure = e.message ?: "操作失败"
                         if (e is ApiFailure && e.status in 409..412) {
+                            if (selected != null && preview?.path == selected?.path) clearPreview()
                             action = null
                             selected = null
                             load(currentPath, preserveMessage = true)
@@ -452,7 +456,10 @@ class MainActivity : ComponentActivity() {
             val expected = request.header("If-Range")
             val changed = expected != null && response.code in 200..206 && response.header("ETag") != expected
             val invalidRange = range && request.header("Range") != null && response.code in 200..205
-            if (changed || invalidRange) {
+            val invalidPartial = range && response.code == 206 && !isValidPartialResponse(
+                request.header("Range"), response.header("Content-Range"), head.length
+            )
+            if (changed || invalidRange || invalidPartial) {
                 response.close()
                 throw IOException("媒体版本或 Range 已变化，请刷新条目后重新打开")
             }

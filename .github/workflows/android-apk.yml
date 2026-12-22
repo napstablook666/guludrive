@@ -14,10 +14,13 @@ concurrency:
   group: android-apk-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  CI: 'true'
+
 jobs:
   apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -27,6 +30,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+      - name: Generate controlled H.264 and AAC video on the runner
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          mkdir -p android/app/src/androidTest/assets android-test-results
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i 'testsrc2=size=320x180:rate=15' \
+            -f lavfi -i 'sine=frequency=440:sample_rate=44100' \
+            -t 90 -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+            -b:v 512k -minrate 512k -maxrate 512k -bufsize 1024k \
+            -x264-params 'nal-hrd=cbr:force-cfr=1' -g 30 \
+            -c:a aac -b:a 64k -movflags +faststart \
+            android/app/src/androidTest/assets/cloud-fixture.mp4
+          ffprobe -v error -show_format -show_streams -of json \
+            android/app/src/androidTest/assets/cloud-fixture.mp4 > android-test-results/media-fixture.json
+      - name: Enable hosted emulator acceleration
+        run: sudo chmod a+rw /dev/kvm
       - name: Unit tests, lint and debug APK
         run: |
           cd android
@@ -40,25 +62,13 @@ jobs:
           profile: pixel_2
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data
           disable-animations: true
-          script: |
-            set +e
-            cd android
-            gradle --no-daemon -p . connectedDebugAndroidTest
-            test_status=$?
-            mkdir -p ../android-test-results
-            adb exec-out screencap -p > ../android-test-results/after-instrumentation.png 2>/dev/null || true
-            adb shell am start -W -n com.guludrive.android.debug/.MainActivity >/dev/null 2>&1
-            adb exec-out screencap -p > ../android-test-results/connection-screen.png 2>/dev/null
-            adb logcat -d -t 5000 > ../android-test-results/logcat.txt 2>/dev/null
-            exit "$test_status"
+          script: node .github/scripts/android-emulator-checks.mjs
       - name: Capture test reports and emulator evidence
         if: always()
         run: |
           mkdir -p android-test-results
           cp -R android/app/build/reports android-test-results/ 2>/dev/null || true
           cp -R android/app/build/outputs/androidTest-results android-test-results/ 2>/dev/null || true
-          adb exec-out screencap -p > android-test-results/final-emulator.png 2>/dev/null || true
-          adb logcat -d -t 5000 > android-test-results/logcat-final.txt 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

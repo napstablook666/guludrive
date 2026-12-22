@@ -1,0 +1,53 @@
+// This entry point is for the GitHub-hosted emulator only; never run locally.
+import { spawnSync } from 'node:child_process';
+import { closeSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+if (process.env.GITHUB_ACTIONS !== 'true') {
+  throw new Error('Android validation must run on the GitHub-hosted runner.');
+}
+
+const evidence = resolve('android-test-results');
+mkdirSync(evidence, { recursive: true });
+writeFileSync(resolve(evidence, 'candidate.json'), JSON.stringify({
+  commit: process.env.GITHUB_SHA,
+  ref: process.env.GITHUB_REF,
+  runUrl: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+  emulator: 'API 35 google_apis x86_64 / pixel_2',
+  media: 'Generated 90s MP4 / H.264 yuv420p 320x180 15fps / AAC 44.1kHz',
+  backend: 'Controlled MockWebServer API and media fixture, not a live Google Photos account',
+}, null, 2));
+
+function capture(command, args, filename) {
+  const output = openSync(resolve(evidence, filename), 'w');
+  try {
+    const result = spawnSync(command, args, { stdio: ['ignore', output, 'inherit'] });
+    if (result.error || result.status !== 0) {
+      console.error(`Evidence capture failed: ${filename}`, result.error ?? result.status);
+    }
+  } finally {
+    closeSync(output);
+  }
+}
+
+spawnSync('adb', ['logcat', '-c'], { stdio: 'inherit' });
+const tests = spawnSync('gradle', ['--no-daemon', '-p', 'android', 'connectedDebugAndroidTest'], { stdio: 'inherit' });
+
+// Collect while emulator-runner still owns a running device, even if tests fail.
+// Individual tests save screenshots before their Activity closes and in @After.
+const screenshots = spawnSync('adb', [
+  'pull', '/sdcard/Android/data/com.guludrive.android.debug/files/cloud-evidence', evidence,
+], { stdio: 'inherit' });
+capture('adb', ['exec-out', 'screencap', '-p'], 'after-instrumentation.png');
+capture('adb', ['logcat', '-d', '-t', '20000'], 'logcat.txt');
+capture('adb', ['shell', 'dumpsys', 'package', 'com.guludrive.android.debug'], 'installed-package.txt');
+capture('adb', ['shell', 'dumpsys', 'media.codec'], 'media-codecs.txt');
+writeFileSync(resolve(evidence, 'execution.json'), JSON.stringify({
+  instrumentationExitCode: tests.status,
+  instrumentationError: tests.error?.message,
+  interactionEvidenceCopied: screenshots.status === 0,
+}, null, 2));
+
+if (tests.error) console.error(tests.error);
+process.exitCode = tests.status ?? 1;
+if (process.exitCode === 0 && screenshots.status !== 0) process.exitCode = 1;

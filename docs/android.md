@@ -4,7 +4,17 @@
 
 ## 云端构建与测试
 
-`.github/workflows/android-apk.yml` 在 GitHub-hosted Ubuntu runner 上运行 JVM 单元测试、Android lint、debug APK/仪器测试 APK 构建，并启动一个 API 35 x86_64 模拟器执行 Compose UI 语义测试。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。成功时下载 `guludrive-android-debug-<commit>` artifact；构建、lint 和仪器测试报告及模拟器日志/截图保留 7 天。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。仪器测试会安装同候选 APK，覆盖连接页语义、MockWebServer 上的 Cookie 登录/目录浏览/文本预览，以及真实 Activity 创建 Media3 播放器并检查认证 HEAD、Range/If-Range/206 请求；fixture 仍不替代真实 GulUDrive 服务、有效媒体解码和真实 BMP/MP4 端到端验收。工作流同时保留连接页和仪器测试结束后的模拟器截图、logcat 与报告。
+`.github/workflows/android-apk.yml` 配置 GitHub-hosted Ubuntu runner：JVM 单元测试、Android lint、debug APK/仪器测试 APK 构建，以及一个 API 35 x86_64 模拟器。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。
+
+仪器测试会安装同候选 APK，并使用仅在 runner 生成的 90 秒 H.264/AAC MP4 与受控 MockWebServer API。用例包含配置 base path 服务地址、Cookie 登录、目录导航、文本/图片预览、预览页重命名/嵌套目录移动/取消删除/ETag 冲突、真实 Media3 首帧回调、65 秒 seek 的鉴权 Range/If-Range/206、全屏旋转与 Back、进度恢复与 ETag 失效、顺序播放禁用 seek/恢复、后台延迟 HEAD 竞态、媒体与管理 401、错误提示及重试。每个用例在交互中和结束/失败时采集实际模拟器截图及脱敏 HTTP trace；采集脚本在模拟器退出前保存安装信息、logcat 和媒体解码器信息。
+
+**这些是待运行的检查，不是已通过的验收结果。** 复核一次运行时，确认 run 的提交与 `candidate.json` 一致，并逐项查看报告、截图和 HTTP trace：
+
+- `guludrive-android-debug-<commit>`：真正的 `app-debug.apk`。
+- `guludrive-android-test-reports-<run_id>`：lint/测试报告、`cloud-evidence/` 交互截图和 HTTP trace、`execution.json`、安装信息及 `media-fixture.json`。
+- 两类 artifact 均保留 7 天。任务完成前须记录 run URL 与 APK artifact 链接，并实际查看关键截图；仅有工作流源码不代表安装、解码或交互成功。
+
+受控夹具验证 APK 与播放器，不替代真实 GulUDrive/Google Photos 后端、真实 BMP 分段/MP4 carrier、物理手机解码器、系统文件选择器上传或外部查看器交接的端到端验收。用例未执行或某项未覆盖时，应随交付记录保留该限制。
 
 客户端测试禁止在本机运行；所有 Gradle 构建、lint、单元测试和 Android 模拟器测试均由上述云端工作流执行。
 
