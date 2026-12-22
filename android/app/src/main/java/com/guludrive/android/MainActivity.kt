@@ -33,7 +33,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.util.UnstableApi
 import java.io.IOException
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -50,6 +52,7 @@ import java.util.Locale
 
 private data class PendingPlayback(val entry: Entry, val head: HeadInfo, val canSeek: Boolean, val resumeAt: Long, val generation: Long)
 
+@OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
     private val prefs by lazy { getSharedPreferences("guludrive", MODE_PRIVATE) }
     private var address by mutableStateOf("")
@@ -61,6 +64,8 @@ class MainActivity : ComponentActivity() {
     private var input by mutableStateOf("")
     private var movePath by mutableStateOf("/")
     private var moveDirectories by mutableStateOf<List<Entry>>(emptyList())
+    private var moveLoading by mutableStateOf(false)
+    private var moveError by mutableStateOf<String?>(null)
     private var movePickerJob: Job? = null
     private var moveGeneration = 0L
     private var entries by mutableStateOf<List<Entry>>(emptyList())
@@ -68,6 +73,8 @@ class MainActivity : ComponentActivity() {
     private var busy by mutableStateOf(false)
     private var uploadProgress by mutableStateOf<Pair<Long, Long>?>(null)
     private var message by mutableStateOf<String?>(null)
+    private var previewError by mutableStateOf<String?>(null)
+    private var dialogError by mutableStateOf<String?>(null)
     private var selected by mutableStateOf<Entry?>(null)
     private var preview by mutableStateOf<Entry?>(null)
 
@@ -169,25 +176,28 @@ class MainActivity : ComponentActivity() {
                 if (loggedIn) TextButton(onClick = { action = "logout" }) { Text("注销") }
             }
             if (!loggedIn) {
-                Spacer(Modifier.height(18.dp))
-                OutlinedTextField(address, { address = it }, label = { Text("服务地址") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("serviceAddress"))
-                OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("username"))
-                OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().testTag("password"))
-                Button(enabled = !busy, onClick = {
-                    busy = true
-                    lifecycleScope.launch {
-                        try {
-                            val c = client(address)
-                            if (c.setupState()) {
-                                c.login(username, password); api = c; loggedIn = true; currentPath = "/"
-                                prefs.edit().putString("address", c.canonicalAddress).apply(); password = ""; load("/")
-                            } else { setupClient = c; setupUser = username; setupPassword = password; setupConfirmPassword = ""; setupPending = true }
-                        } catch (e: Exception) { message = e.message ?: "连接失败" } finally { busy = false }
-                    }
-                }, modifier = Modifier.fillMaxWidth().testTag("connectButton")) { Text(if (busy) "连接中…" else "连接并登录") }
-                message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                Text("首次使用会先显示服务端初始化确认；会话 Cookie 只保存在内存中。", style = MaterialTheme.typography.bodySmall)
-            } else if (playerEntry != null) PlayerScreen(playerEntry!!)
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    Spacer(Modifier.height(18.dp))
+                    OutlinedTextField(address, { address = it }, label = { Text("服务地址") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("serviceAddress"))
+                    OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("username"))
+                    OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().testTag("password"))
+                    Button(enabled = !busy, onClick = {
+                        busy = true
+                        lifecycleScope.launch {
+                            try {
+                                val c = client(address)
+                                if (c.setupState()) {
+                                    c.login(username, password); api = c; loggedIn = true; currentPath = "/"
+                                    prefs.edit().putString("address", c.canonicalAddress).apply(); password = ""; load("/")
+                                } else { setupClient = c; setupUser = username; setupPassword = password; setupConfirmPassword = ""; setupPending = true }
+                            } catch (e: Exception) { message = e.message ?: "连接失败" } finally { busy = false }
+                        }
+                    }, modifier = Modifier.fillMaxWidth().testTag("connectButton")) { Text(if (busy) "连接中…" else "连接并登录") }
+                    message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { message = null }) { Text("清除错误") } }
+                    Text("首次使用会先显示服务端初始化确认；会话 Cookie 只保存在内存中。", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            else if (playerEntry != null) PlayerScreen(playerEntry!!)
             else if (preview != null) PreviewScreen(preview!!, previewText, context)
             else {
                 val pathParts = currentPath.trim('/').split('/').filter { it.isNotEmpty() }
@@ -273,10 +283,20 @@ class MainActivity : ComponentActivity() {
                         TextButton(enabled = movePath != "/", onClick = { movePath = ApiClient.parent(movePath).ifBlank { "/" }; loadMoveDirectories(selected!!) }) { Text("上一级") }
                         TextButton(onClick = { input = movePath }) { Text("移动到此处") }
                     }
-                    moveDirectories.forEach { directory -> TextButton(onClick = { movePath = directory.path; loadMoveDirectories(selected!!) }) { Text("📁 ${directory.name}") } }
-                } else OutlinedTextField(input, { input = it }, label = { Text("名称") })
+                    if (moveLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    moveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (!moveLoading && moveError == null && moveDirectories.isEmpty()) Text("此目录没有可选子目录", style = MaterialTheme.typography.bodySmall)
+                    LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                        items(moveDirectories, key = { it.path }) { directory ->
+                            TextButton(onClick = { movePath = directory.path; input = directory.path; loadMoveDirectories(selected!!) }) {
+                                Text("📁 ${directory.name}", maxLines = 1)
+                            }
+                        }
+                    }
+                    } else OutlinedTextField(input, { input = it }, label = { Text("名称") })
+                dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }, confirmButton = { TextButton(enabled = !busy, onClick = {
-                busy = true; operationJob?.cancel()
+                busy = true; dialogError = null; operationJob?.cancel()
                 operationJob = lifecycleScope.launch {
                     val c = api
                     val operationPage = pageGeneration
@@ -309,7 +329,7 @@ class MainActivity : ComponentActivity() {
                             selected = null
                             load(currentPath, preserveMessage = true)
                             message = "条目已变化，列表已刷新；请重新选择并确认操作。$failure"
-                        } else message = failure
+                        } else { dialogError = failure; message = failure }
                     } finally { if (api === c) busy = false }
                 }
             }) { Text(if (kind == "delete") "删除" else "保存", color = if (kind == "delete") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) } }, dismissButton = { TextButton(onClick = { action = null }) { Text("取消") } })
@@ -326,6 +346,9 @@ class MainActivity : ComponentActivity() {
     private fun loadMoveDirectories(source: Entry) {
         val c = api ?: return
         val generation = ++moveGeneration
+        moveDirectories = emptyList()
+        moveLoading = true
+        moveError = null
         movePickerJob?.cancel()
         movePickerJob = lifecycleScope.launch {
             try {
@@ -333,7 +356,11 @@ class MainActivity : ComponentActivity() {
                 if (api === c && generation == moveGeneration && action == "move") {
                     moveDirectories = listing.entries.filter { it.isDir && it.path != source.path && !(source.isDir && it.path.startsWith(source.path.trimEnd('/') + "/")) }
                 }
-            } catch (e: Exception) { if (api === c && generation == moveGeneration) message = e.message ?: "无法读取目标目录" }
+            } catch (e: Exception) {
+                if (api === c && generation == moveGeneration) moveError = e.message ?: "无法读取目标目录"
+            } finally {
+                if (api === c && generation == moveGeneration) moveLoading = false
+            }
         }
     }
 
@@ -341,7 +368,7 @@ class MainActivity : ComponentActivity() {
         if (entry.isDir) { load(entry.path); return }
         val type = entry.contentType.lowercase(Locale.ROOT)
         if (type.startsWith("video/")) { play(entry); return }
-        preview = entry; previewText = null; previewBytes = null; message = null
+        preview = entry; previewText = null; previewBytes = null; previewError = null; message = null
         val isText = type.startsWith("text/") || type.contains("json") || entry.name.endsWith(".txt", true) || entry.name.endsWith(".md", true)
         val isImage = type.startsWith("image/")
         if (!isText && !isImage) { message = "此类型没有应用内预览，可用下方外部应用打开"; return }
@@ -350,8 +377,12 @@ class MainActivity : ComponentActivity() {
             val c = api ?: return@launch
             try {
                 val bytes = c.content(entry, if (isImage) 32 * 1024 * 1024 else 2 * 1024 * 1024)
-                if (api === c && generation == itemGeneration && preview?.path == entry.path) { if (isText) previewText = bytes.decodeUtf8Strict() else previewBytes = bytes }
-            } catch (e: Exception) { if (api === c && generation == itemGeneration && preview?.path == entry.path) message = e.message ?: "预览失败" }
+                if (api === c && generation == itemGeneration && preview?.path == entry.path) {
+                    if (isText) previewText = bytes.decodeUtf8Strict() else previewBytes = bytes
+                }
+            } catch (e: Exception) {
+                if (api === c && generation == itemGeneration && preview?.path == entry.path) previewError = e.message ?: "预览失败"
+            }
         }
     }
 
@@ -360,18 +391,31 @@ class MainActivity : ComponentActivity() {
         var showImageToolbar by remember(entry.path) { mutableStateOf(true) }
         val transform = rememberTransformableState { zoom, pan, _ -> scale = (scale * zoom).coerceIn(1f, 5f); offsetX += pan.x; offsetY += pan.y }
         Column(Modifier.fillMaxSize()) {
-            if (!entry.contentType.startsWith("image/") || showImageToolbar) Row(verticalAlignment = Alignment.CenterVertically) { TextButton(onClick = { clearPreview() }) { Text("‹ 返回") }; Text(entry.name, Modifier.weight(1f), maxLines = 1); TextButton(onClick = { selected = entry }) { Text("管理") }; TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("打开/分享") } }
+            if (!entry.contentType.startsWith("image/") || showImageToolbar) Row(verticalAlignment = Alignment.CenterVertically) { TextButton(onClick = { clearPreview() }) { Text("‹ 返回") }; Text(entry.name, Modifier.weight(1f), maxLines = 1); TextButton(onClick = { selected = entry; dialogError = null }) { Text("管理") }; TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("打开/分享") } }
+            previewError?.let { error ->
+                Text(error, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
+                Row(Modifier.padding(horizontal = 16.dp)) {
+                    TextButton(onClick = { retryPreview(entry) }) { Text("重试") }
+                    TextButton(onClick = { shareEntry(entry, context) }) { Text("下载并用外部应用打开") }
+                }
+            }
             when {
                 entry.contentType.startsWith("image/") && previewBytes != null -> { val image = remember(entry.path, previewBytes) { previewBytes?.decodePreviewBitmap() }; if (image == null) Text("无法解码图片") else Image(image, entry.name, Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale, translationX = offsetX, translationY = offsetY).transformable(transform).clickable { showImageToolbar = !showImageToolbar }) }
                 text != null -> verticalScrollText(text)
-                message != null -> Column(Modifier.padding(16.dp)) { Text("${entry.contentType.ifBlank { "未知类型" }} · ${formatSize(entry.size)}", style = MaterialTheme.typography.bodyMedium); Text(message!!, color = MaterialTheme.colorScheme.error); TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("下载并用外部应用打开") } }
+                message != null -> Column(Modifier.padding(16.dp)) {
+                    Text("${entry.contentType.ifBlank { "未知类型" }} · ${formatSize(entry.size)}", style = MaterialTheme.typography.bodyMedium)
+                    Text(message!!, color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { retryPreview(entry) }) { Text("重试") }
+                    TextButton(onClick = { shareEntry(entry, context) }) { Text("下载并用外部应用打开") }
+                }
+                previewError != null -> Spacer(Modifier.height(1.dp))
                 else -> CircularProgressIndicator(Modifier.padding(24.dp))
             }
         }
     }
 
-    private fun retryPreview(entry: Entry) { preview = null; previewText = null; previewBytes = null; open(entry) }
-    private fun clearPreview() { itemJob?.cancel(); preview = null; previewText = null; previewBytes = null; message = null }
+    private fun retryPreview(entry: Entry) { previewError = null; preview = null; previewText = null; previewBytes = null; open(entry) }
+    private fun clearPreview() { itemJob?.cancel(); preview = null; previewText = null; previewBytes = null; previewError = null; message = null }
 
     private fun shareEntry(entry: Entry, context: android.content.Context) {
         val c = api ?: return; itemJob?.cancel()
@@ -383,7 +427,7 @@ class MainActivity : ComponentActivity() {
                 if (api !== c) return@launch
                 val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.files", file)
                 startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, entry.contentType.ifBlank { "application/octet-stream" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-            } catch (e: Exception) { if (api === c) message = e.message ?: "下载或打开失败；请安装兼容应用后重试" }
+            } catch (e: Exception) { if (api === c) { val failure = e.message ?: "下载或打开失败；请安装兼容应用后重试"; if (preview?.path == entry.path) previewError = failure else message = failure } }
         }
     }
 
@@ -436,9 +480,9 @@ class MainActivity : ComponentActivity() {
             player?.release(); player = null; playerEntry = entry; message = null; canSeek = false
             try {
                 val head = c.head(entry); val range = c.probeRange(entry, head).supportsRange
-                val key = positionKey(c, entry, head.etag); val saved = if (retry || !range) 0L else prefs.getLong(key, 0L)
+                val key = positionKey(c, entry, head.etag); val saved = if (!range) 0L else prefs.getLong(key, 0L)
                 if (api !== c || generation != itemGeneration || playerEntry?.path != entry.path) return@launch
-                if (saved > 0L && !retry) pendingPlayback = PendingPlayback(entry, head, range, saved, generation) else startPlayback(entry, head, range, 0L, generation)
+                if (saved > 0L && !retry) pendingPlayback = PendingPlayback(entry, head, range, saved, generation) else startPlayback(entry, head, range, if (retry) saved else 0L, generation)
             } catch (e: Exception) { if (api === c && generation == itemGeneration) message = e.message ?: "视频加载失败" }
         }
     }
