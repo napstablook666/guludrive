@@ -27,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -84,6 +86,7 @@ class MainActivity : ComponentActivity() {
     private var playbackState by mutableIntStateOf(Player.STATE_IDLE)
     private var playbackIsPlaying by mutableStateOf(false)
     private var playbackDuration by mutableLongStateOf(0L)
+    private var firstFrameShown by mutableStateOf(false)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         foreground = true
@@ -388,16 +391,16 @@ class MainActivity : ComponentActivity() {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { if (fullscreen) toggleFullscreen() else closePlayer() }) { Text(if (fullscreen) "退出全屏" else "‹ 返回") }
                 Text(entry.name, Modifier.weight(1f), maxLines = 1)
-                TextButton(onClick = { toggleFullscreen() }) { Text(if (fullscreen) "退出全屏" else "全屏 / 旋转") }
+                TextButton(modifier = Modifier.testTag("fullscreenToggle"), onClick = { toggleFullscreen() }) { Text(if (fullscreen) "退出全屏" else "全屏 / 旋转") }
             }
-            AndroidView(factory = { ctx -> PlayerView(ctx).apply { player = this@MainActivity.player; useController = false } }, update = { it.player = player }, modifier = Modifier.fillMaxWidth().weight(1f))
-            Text("${formatDuration(position)} / ${formatDuration(duration)}", Modifier.padding(horizontal = 12.dp))
+            AndroidView(factory = { ctx -> PlayerView(ctx).apply { player = this@MainActivity.player; useController = false } }, update = { it.player = player }, modifier = Modifier.fillMaxWidth().weight(1f).testTag("videoSurface").semantics { stateDescription = if (firstFrameShown) "首帧已显示" else "等待首帧" })
+            Text("${formatDuration(position)} / ${formatDuration(duration)}", Modifier.padding(horizontal = 12.dp).testTag("playbackTime"))
             if (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_IDLE) {
                 Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Text(if (playbackState == Player.STATE_IDLE) "正在连接媒体…" else "缓冲中…", Modifier.padding(start = 8.dp)) }
             }
-            if (canSeek && duration > 0) Slider(value = position.coerceIn(0, duration).toFloat(), onValueChange = { player?.seekTo(it.toLong()) }, valueRange = 0f..duration.toFloat())
+            if (canSeek && duration > 0) Slider(modifier = Modifier.testTag("seekSlider"), value = position.coerceIn(0, duration).toFloat(), onValueChange = { player?.seekTo(it.toLong()) }, valueRange = 0f..duration.toFloat())
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { player?.let { if (it.isPlaying) it.pause() else it.play() } }) { Text(if (playbackIsPlaying) "暂停" else "播放") }
+                TextButton(modifier = Modifier.testTag("playbackToggle"), onClick = { player?.let { if (it.isPlaying) it.pause() else it.play() } }) { Text(if (playbackIsPlaying) "暂停" else "播放") }
                 Text(if (canSeek) "已验证 Range/206 · 可拖动进度" else "顺序播放 · seek 与恢复已禁用", Modifier.padding(12.dp))
             }
             message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { retryPlayback(entry) }) { Text("重试") } }
@@ -440,7 +443,7 @@ class MainActivity : ComponentActivity() {
         if (api !== c || generation != itemGeneration || playerEntry?.path != entry.path) return
         if (position > 0 && !range) return
         player?.release(); player = null; canSeek = range; playbackEnded = false
-        playbackState = Player.STATE_IDLE; playbackIsPlaying = false; playbackDuration = 0L
+        playbackState = Player.STATE_IDLE; playbackIsPlaying = false; playbackDuration = 0L; firstFrameShown = false
         val mediaHttp = c.http.newBuilder().addNetworkInterceptor { chain ->
             val request = chain.request()
             val response = chain.proceed(request)
@@ -460,6 +463,7 @@ class MainActivity : ComponentActivity() {
                 override fun onIsPlayingChanged(isPlaying: Boolean) { if (api === c && player === exo) playbackIsPlaying = isPlaying }
                 override fun onPlaybackStateChanged(playbackState: Int) { if (api === c && player === exo) { this@MainActivity.playbackState = playbackState; playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L; if (playbackState == Player.STATE_ENDED) playbackEnded = true } }
                 override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) { if (api === c && player === exo) playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L }
+                override fun onRenderedFirstFrame() { if (api === c && player === exo) firstFrameShown = true }
                 override fun onPlayerError(error: PlaybackException) {
                     if (api !== c || player !== exo) return
 
