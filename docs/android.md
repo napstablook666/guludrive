@@ -4,16 +4,18 @@
 
 ## 云端构建与测试
 
-`.github/workflows/android-apk.yml` 在 GitHub-hosted Ubuntu runner 上运行单元测试、Android lint、debug APK 构建，并启动一个 API 35 x86_64 模拟器运行仪器化启动检查。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。成功时下载 `guludrive-android-debug-<commit>` artifact；测试报告保留 7 天。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。当前仪器化用例只验证应用启动和服务连接界面；真实服务登录、文件操作、鉴权媒体 Range/seek 仍需后续候选版本验收，不能据此声称已完成端到端播放。
+`.github/workflows/android-apk.yml` 在 GitHub-hosted Ubuntu runner 上运行 JVM 单元测试、Android lint、debug APK/仪器测试 APK 构建，并启动一个 API 35 x86_64 模拟器执行 Compose UI 语义测试。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。成功时下载 `guludrive-android-debug-<commit>` artifact；构建、lint 和仪器测试报告及模拟器日志/截图保留 7 天。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。仪器测试包含 Compose 连接页语义检查，以及 MockWebServer 上的 Cookie 登录、目录 Entry、ETag 条件写冲突、HEAD/If-Range/206 seek 与媒体请求 401 清会话；这些 fixture 不替代真实 GulUDrive 服务和实际 Media3 解码验收。当前仍需对同候选 APK 做真实服务登录、文件管理、播放器首帧/暂停/拖动、BMP Range 与 MP4 顺序路径测试。
 
 客户端测试禁止在本机运行；所有 Gradle 构建、lint、单元测试和 Android 模拟器测试均由上述云端工作流执行。
 
 ## 客户端能力与播放说明
 
-- 浏览根桶及目录、当前目录过滤/刷新、查看条目属性；通过现有接口新建桶/目录、上传文件、重命名、移动和带 ETag 的删除。
-- 图片与严格 UTF-8 文本预览；图片输入上限为 32 MiB 并按最大边 2048 像素降采样，文本上限为 2 MiB。其他类型显示不支持的预览状态。
-- 视频使用 Media3/Android 平台解码器与同一个 Cookie 会话访问 `/api/file`。服务响应 `Accept-Ranges: bytes` 时可拖动进度；`Accept-Ranges: none` 时显示顺序播放提示并禁用进度条拖动。MP4 carrier 当前不支持 Range，BMP carrier 可由服务端支持 Range；实际播放仍取决于容器、编码、设备解码器、网络与服务响应，不承诺所有文件兼容，也不转码。
-- 播放位置按服务 host、canonical path 和 ETag 保存；后台时暂停并记录位置，退出播放页释放播放器。登录 Cookie 不进入 URL，OkHttp 自动重定向关闭。
+- 浏览根桶及目录、当前目录过滤/排序/刷新、查看条目属性；通过现有接口新建桶/目录、上传文件、重命名、移动和带真实 ETag 的删除。根桶条目的 ETag 来自 `/api/files` 的实际目录 Entry。
+- 图片与严格 UTF-8 文本预览；图片输入上限为 32 MiB 并按最大边 2048 像素降采样，文本上限为 2 MiB。其他类型可下载到应用缓存并以受控 FileProvider URI 打开；下载上限为 128 MiB，不分享服务凭据。
+- 视频通过 Media3、同一 OkHttp Cookie 会话访问 `/api/file`。探测阶段用 `Range: bytes=0-0` 与 `If-Range: <ETag>`，只有真实 `206` 且 `Content-Range` 匹配才启用 seek 和恢复位置。MP4 carrier 的服务端合同为 `Accept-Ranges: none`，因此按顺序播放；BMP carrier 可支持 Range。实际容器/编码播放仍取决于 Media3 与设备解码器，不转码、不承诺所有格式兼容。
+- 播放位置键使用规范化完整服务地址（含 scheme、端口和 base path）、canonical path 与当前 ETag；恢复前重新 HEAD，失效位置不复用。后台暂停并保存位置，返回时释放播放器，Activity 销毁时释放；全屏 Back 先退出全屏。
+- HTTP 401 清理该服务 Cookie 并返回登录；403、404/416、5xx/网络错误分别显示权限、条目/范围或可重试反馈。自动重定向关闭，媒体和 API 请求共用 CookieJar。
+
 
 连接地址允许 HTTPS，亦允许用户明确输入的 HTTP 局域网地址。由于该 APK 为支持此配置启用了 Android cleartext 请求，HTTP 会以明文传输；敏感登录优先使用 HTTPS。
 

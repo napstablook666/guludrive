@@ -22,4 +22,20 @@ class ApiTest {
         assertEquals("/bucket/folder/", ApiClient.parent(entry.path))
         assertEquals("/", ApiClient.parent("/bucket"))
     }
+
+    @Test fun fullServiceAddressKeepsSchemePortAndBasePath() {
+        val client = ApiClient("https://drive.example:9443/gulu/")
+        assertEquals("https://drive.example:9443/gulu", client.canonicalAddress)
+        assertEquals("https://drive.example:9443/gulu/api/file?path=%2Fbucket%2Fa.mp4", client.mediaUrl(Entry("7", "/bucket/a.mp4", "a.mp4", false, 42, "", 3, "video/mp4")).toString())
+    }
+
+    @Test fun namesAndCanonicalPathsRejectTraversalAndSeparators() {
+        assertEquals("report.txt", ApiClient.validateBasename(" report.txt "))
+        listOf("", ".", "..", "nested/name", "nested\\name").forEach { value ->
+            assertThrows(IllegalArgumentException::class.java) { ApiClient.validateBasename(value) }
+        }
+        listOf("relative/path", "/a/../b", "/a\\b").forEach { value ->
+            assertThrows(IllegalArgumentException::class.java) { ApiClient.canonicalPath(value) }
+        }
+    }
 }

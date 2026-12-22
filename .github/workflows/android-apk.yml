@@ -41,14 +41,15 @@ jobs:
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data
           disable-animations: true
           script: |
-            set -euo pipefail
+            set +e
             cd android
             gradle --no-daemon -p . connectedDebugAndroidTest
+            test_status=$?
             mkdir -p ../android-test-results
-            adb shell am start -W -n com.guludrive.android.debug/.MainActivity
-            adb exec-out screencap -p > ../android-test-results/emulator.png
-            adb logcat -d -t 3000 > ../android-test-results/logcat.txt
-      - name: Capture test reports and emulator screenshot
+            adb shell am start -W -n com.guludrive.android.debug/.MainActivity >/dev/null 2>&1
+            adb exec-out screencap -p > ../android-test-results/connection-screen.png 2>/dev/null
+            adb logcat -d -t 5000 > ../android-test-results/logcat.txt 2>/dev/null
+            exit "$test_status"
         if: always()
         run: |
           mkdir -p android-test-results
