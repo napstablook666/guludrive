@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
     private var setupPending by mutableStateOf(false)
     private var currentPath by mutableStateOf("/")
     private var action by mutableStateOf<String?>(null)
+    private var input by mutableStateOf("")
     private var movePath by mutableStateOf("/")
     private var moveDirectories by mutableStateOf<List<Entry>>(emptyList())
     private var movePickerJob: Job? = null
@@ -128,7 +129,6 @@ class MainActivity : ComponentActivity() {
         var password by remember { mutableStateOf("") }
         var filter by remember { mutableStateOf("") }
         var sortMode by remember { mutableIntStateOf(0) }
-        var input by remember { mutableStateOf("") }
         var busy by remember { mutableStateOf(false) }
         var uploadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
         var setupClient by remember { mutableStateOf<ApiClient?>(null) }
@@ -301,6 +301,8 @@ class MainActivity : ComponentActivity() {
                         if (api !== c || operationPage != pageGeneration || operationItem != itemGeneration) return@launch
                         val failure = e.message ?: "操作失败"
                         if (e is ApiFailure && e.status in 409..412) {
+                            action = null
+                            selected = null
                             load(currentPath, preserveMessage = true)
                             message = "条目已变化，列表已刷新；请重新选择并确认操作。$failure"
                         } else message = failure
@@ -449,14 +451,15 @@ class MainActivity : ComponentActivity() {
             val response = chain.proceed(request)
             val expected = request.header("If-Range")
             val changed = expected != null && response.code in 200..206 && response.header("ETag") != expected
-            val invalidRange = request.header("Range") != null && response.code in 200..206 && response.code != 206
+            val invalidRange = range && request.header("Range") != null && response.code in 200..205
             if (changed || invalidRange) {
                 response.close()
                 throw IOException("媒体版本或 Range 已变化，请刷新条目后重新打开")
             }
             response
         }.build()
-        val factory = OkHttpDataSource.Factory(mediaHttp).setUserAgent("GulUDrive-Android").setDefaultRequestProperties(mapOf("If-Range" to head.etag))
+        val factory = OkHttpDataSource.Factory(mediaHttp).setUserAgent("GulUDrive-Android")
+        if (range) factory.setDefaultRequestProperties(mapOf("If-Range" to head.etag))
         player = ExoPlayer.Builder(this).setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(factory)).build().also { exo ->
             exo.setMediaItem(MediaItem.Builder().setUri(c.mediaUrl(entry).toString()).setMimeType(entry.contentType).build())
             exo.addListener(object : Player.Listener {
@@ -513,6 +516,7 @@ class MainActivity : ComponentActivity() {
         itemGeneration++
         itemJob?.cancel()
         pendingPlayback = null
+        if (playerEntry != null) message = "后台已暂停播放，请点击重试继续播放"
         player?.pause()
         val e = playerEntry; val c = api; val active = player
         if (e != null && c != null && active != null) prefs.edit().putLong(positionKey(c, e, e.etag), if (playbackEnded) 0L else active.currentPosition).apply()

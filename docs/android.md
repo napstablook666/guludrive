@@ -13,7 +13,7 @@
 - 浏览根桶及目录、当前目录过滤/排序/刷新、查看条目属性；通过现有接口新建桶/目录、上传文件、重命名、移动和带真实 ETag 的删除。根桶条目的 ETag 来自 `/api/files` 的实际目录 Entry。
 - 图片与严格 UTF-8 文本预览；图片输入上限为 32 MiB 并按最大边 2048 像素降采样，文本上限为 2 MiB。其他类型可下载到应用缓存并以受控 FileProvider URI 打开；下载上限为 128 MiB，不分享服务凭据。
 - 视频通过 Media3、同一 OkHttp Cookie 会话访问 `/api/file`。探测阶段用 `Range: bytes=0-0` 与 `If-Range: <ETag>`，只有真实 `206` 且 `Content-Range` 匹配才启用 seek 和恢复位置。MP4 carrier 的服务端合同为 `Accept-Ranges: none`，因此按顺序播放；BMP carrier 可支持 Range。实际容器/编码播放仍取决于 Media3 与设备解码器，不转码、不承诺所有格式兼容。
-- 播放位置键使用规范化完整服务地址（含 scheme、端口和 base path）、canonical path 与当前 ETag；恢复前重新 HEAD，失效位置不复用。后台暂停并保存位置，回到前台后由用户继续播放；Activity 销毁时释放播放器，旋转保留播放器实例与当前位置；全屏 Back 先退出全屏。
+- 播放位置键使用规范化完整服务地址（含 scheme、端口和 base path）、canonical path 与当前 ETag；恢复前重新 HEAD，失效位置不复用。后台暂停并保存位置，回到前台后提示用户重试继续播放；Activity 销毁时释放播放器，旋转保留播放器实例与当前位置；全屏 Back 先退出全屏。
 - HTTP 401 清理该服务 Cookie 并返回登录；403、404/416、5xx/网络错误分别显示权限、条目/范围或可重试反馈。自动重定向关闭，媒体和 API 请求共用 CookieJar。
 
 
