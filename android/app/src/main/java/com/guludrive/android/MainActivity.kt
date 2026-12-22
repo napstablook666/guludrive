@@ -13,7 +13,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.rememberTransformableState
@@ -211,13 +210,27 @@ class MainActivity : ComponentActivity() {
             else if (preview != null) PreviewScreen(preview!!, previewText, context)
             else {
                 val pathParts = currentPath.trim('/').split('/').filter { it.isNotEmpty() }
-                Row(Modifier.fillMaxWidth().testTag("currentDirectory").horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                    Text("所有桶", modifier = Modifier.clickable { load("/") }, style = MaterialTheme.typography.titleMedium)
-                    pathParts.forEachIndexed { index, part ->
-                        Text(" / ", style = MaterialTheme.typography.titleMedium)
-                        Text(part, modifier = Modifier.clickable { load("/" + pathParts.take(index + 1).joinToString("/")) }, maxLines = 1, style = MaterialTheme.typography.titleMedium)
+                var pathMenuOpen by remember(currentPath) { mutableStateOf(false) }
+                Column(Modifier.fillMaxWidth().testTag("currentDirectory")) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { load("/") }) { Text("所有桶") }
+                        Text("/")
+                        TextButton(onClick = { pathMenuOpen = true }, modifier = Modifier.weight(1f)) {
+                            Text(currentPath.trim('/').ifBlank { "根目录" }, maxLines = 1)
+                        }
+                        DropdownMenu(expanded = pathMenuOpen, onDismissRequest = { pathMenuOpen = false }) {
+                            TextButton(onClick = { pathMenuOpen = false; load("/") }) { Text("所有桶") }
+                            pathParts.forEachIndexed { index, part ->
+                                val destination = "/" + pathParts.take(index + 1).joinToString("/")
+                                DropdownMenuItem(
+                                    text = { Text(destination, maxLines = 1) },
+                                    onClick = { pathMenuOpen = false; load(destination) }
+                                )
+                            }
+                        }
                     }
-                    TextButton(onClick = { action = "goto"; input = currentPath }) { Text("跳转") }
+                    Text("当前路径：$currentPath", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                    TextButton(onClick = { action = "goto"; input = currentPath }) { Text("跳转到路径") }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(filter, { filter = it }, label = { Text("搜索当前目录") }, singleLine = true, modifier = Modifier.weight(1f))
@@ -401,7 +414,19 @@ class MainActivity : ComponentActivity() {
         var showImageToolbar by remember(entry.path) { mutableStateOf(true) }
         val transform = rememberTransformableState { zoom, pan, _ -> scale = (scale * zoom).coerceIn(1f, 5f); offsetX += pan.x; offsetY += pan.y }
         Column(Modifier.fillMaxSize()) {
-            if (!entry.contentType.startsWith("image/") || showImageToolbar) Row(verticalAlignment = Alignment.CenterVertically) { TextButton(onClick = { clearPreview() }) { Text("‹ 返回") }; Text(entry.name, Modifier.weight(1f), maxLines = 1); TextButton(onClick = { selected = entry; dialogError = null }) { Text("管理") }; TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("打开/分享") } }
+            if (!entry.contentType.startsWith("image/") || showImageToolbar) {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { clearPreview() }) { Text("‹ 返回") }
+                        Text(entry.name, Modifier.weight(1f), maxLines = 1)
+                        TextButton(onClick = { selected = entry; dialogError = null }) { Text("管理") }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { retryPreview(entry) }) { Text("重试") }
+                        TextButton(onClick = { shareEntry(entry, context) }) { Text("打开/分享") }
+                    }
+                }
+            }
             previewError?.let { error ->
                 Text(error, Modifier.padding(horizontal = 16.dp).testTag("previewError"), color = MaterialTheme.colorScheme.error)
                 Row(Modifier.padding(horizontal = 16.dp)) {
