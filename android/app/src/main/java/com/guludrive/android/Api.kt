@@ -179,12 +179,15 @@ class ApiClient(address: String, private val onUnauthorized: (ApiClient) -> Unit
         val url = endpoint("/api/file").newBuilder().addQueryParameter("path", entry.path).build()
         val request = Request.Builder().url(url).header("Range", "bytes=0-0").header("If-Range", head.etag).build()
         execute(request).use { response ->
+            if (response.code != 200 && response.code != 206) throw ApiFailure(response.code, messageFor(response.code))
             val contentRange = response.header("Content-Range").orEmpty()
             val exactRange = contentRange == "bytes 0-0/${head.length}"
-            val etagMatches = response.header("ETag") == head.etag
-            RangeInfo(head, response.code == 206 && exactRange && etagMatches)
+            val responseEtag = response.header("ETag") ?: throw ApiFailure(412, "媒体响应缺少 ETag，请刷新后重试")
+            if (responseEtag != head.etag) throw ApiFailure(412, "媒体版本已变化，请刷新条目后重新打开")
+            RangeInfo(head, response.code == 206 && exactRange)
         }
     }
+
 
     suspend fun content(entry: Entry, maxBytes: Int): ByteArray = withContext(Dispatchers.IO) {
         if (entry.size > maxBytes) throw ApiFailure(413, "文件超过预览上限（${maxBytes / (1024 * 1024)} MiB）")

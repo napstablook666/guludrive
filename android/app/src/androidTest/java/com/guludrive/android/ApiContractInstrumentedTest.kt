@@ -91,4 +91,22 @@ class ApiContractInstrumentedTest {
             assertEquals("1", request.getHeader("X-GuluDrive-Request"))
         } finally { server.shutdown() }
     }
+    @Test
+    fun rangeProbeRejectsChangedVersionAndPreservesForbiddenStatus() = runBlocking {
+        val server = MockWebServer(); server.start()
+        try {
+            val client = ApiClient(server.url("/").toString())
+            val entry = Entry("etag", "/bucket/clip.mp4", "clip.mp4", false, 128, "", 1, "video/mp4")
+            server.enqueue(MockResponse().setResponseCode(200).addHeader("Content-Length", "128").addHeader("Accept-Ranges", "bytes").addHeader("ETag", entry.etag))
+            server.enqueue(MockResponse().setResponseCode(206).addHeader("Content-Range", "bytes 0-0/128").addHeader("ETag", "\"etag-2\"").setBody("x"))
+            val head = client.head(entry)
+            try { client.probeRange(entry, head); throw AssertionError("expected stale media version") }
+            catch (e: ApiFailure) { assertEquals(412, e.status) }
+
+            server.enqueue(MockResponse().setResponseCode(403).setBody("{}"))
+            try { client.probeRange(entry, head); throw AssertionError("expected forbidden response") }
+            catch (e: ApiFailure) { assertEquals(403, e.status) }
+        } finally { server.shutdown() }
+    }
+
 }

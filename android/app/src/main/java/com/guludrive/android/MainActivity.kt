@@ -13,6 +13,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
@@ -30,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
+import java.io.IOException
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -52,6 +55,11 @@ class MainActivity : ComponentActivity() {
     private var loggedIn by mutableStateOf(false)
     private var setupPending by mutableStateOf(false)
     private var currentPath by mutableStateOf("/")
+    private var action by mutableStateOf<String?>(null)
+    private var movePath by mutableStateOf("/")
+    private var moveDirectories by mutableStateOf<List<Entry>>(emptyList())
+    private var movePickerJob: Job? = null
+    private var moveGeneration = 0L
     private var entries by mutableStateOf<List<Entry>>(emptyList())
     private var loading by mutableStateOf(false)
     private var message by mutableStateOf<String?>(null)
@@ -72,8 +80,13 @@ class MainActivity : ComponentActivity() {
     private var pageGeneration = 0L
     private var itemGeneration = 0L
 
+    private var foreground = false
+    private var playbackState by mutableIntStateOf(Player.STATE_IDLE)
+    private var playbackIsPlaying by mutableStateOf(false)
+    private var playbackDuration by mutableLongStateOf(0L)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        foreground = true
         address = prefs.getString("address", "") ?: ""
         setContent { GulUDriveTheme { Surface(Modifier.fillMaxSize().safeDrawingPadding()) { AppUi() } } }
     }
@@ -83,19 +96,20 @@ class MainActivity : ComponentActivity() {
             if (api !== unauthorized) return@runOnUiThread
             closePlayer()
             itemJob?.cancel(); pageJob?.cancel()
-            api = null; loggedIn = false; entries = emptyList(); selected = null
+            api = null; loggedIn = false; entries = emptyList(); selected = null; currentPath = "/"; pendingPlayback = null
+            action = null; setupPending = false
             preview = null; previewText = null; previewBytes = null
             message = "登录已失效，请重新登录"
         }
     }
 
-    private fun load(path: String = currentPath) {
+    private fun load(path: String = currentPath, preserveMessage: Boolean = false) {
         val c = api ?: return
         val requested = ApiClient.canonicalPath(path)
         val generation = ++pageGeneration
         pageJob?.cancel()
         pageJob = lifecycleScope.launch {
-            loading = true; message = null
+            loading = true; if (!preserveMessage) message = null
             try {
                 val result = c.listing(requested)
                 if (api === c && generation == pageGeneration) { currentPath = requested; entries = result.entries }
@@ -110,8 +124,7 @@ class MainActivity : ComponentActivity() {
         var username by remember { mutableStateOf("") }
         var password by remember { mutableStateOf("") }
         var filter by remember { mutableStateOf("") }
-        var sortByName by remember { mutableStateOf(true) }
-        var action by remember { mutableStateOf<String?>(null) }
+        var sortMode by remember { mutableIntStateOf(0) }
         var input by remember { mutableStateOf("") }
         var busy by remember { mutableStateOf(false) }
         var uploadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
@@ -125,15 +138,16 @@ class MainActivity : ComponentActivity() {
                 operationJob?.cancel()
                 operationJob = lifecycleScope.launch {
                     val c = api ?: return@launch
+                    val originPage = pageGeneration
                     busy = true; uploadProgress = null
                     try {
                         val name = displayName(context.contentResolver, uri)
                         val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
                         val length = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-                        context.contentResolver.openInputStream(uri)?.use { stream -> c.upload(currentPath, name, stream, mime, length) { sent, total -> runOnUiThread { uploadProgress = sent to total } } } ?: error("无法读取文件")
-                        load()
-                    } catch (e: Exception) { message = e.message ?: "上传失败" }
-                    finally { busy = false; uploadProgress = null }
+                        context.contentResolver.openInputStream(uri)?.use { stream -> c.upload(currentPath, name, stream, mime, length) { sent, total -> runOnUiThread { if (api === c && pageGeneration == originPage) uploadProgress = sent to total } } } ?: error("无法读取文件")
+                        if (api === c && pageGeneration == originPage) load()
+                    } catch (e: Exception) { if (api === c && pageGeneration == originPage) message = e.message ?: "上传失败" }
+                    finally { if (api === c) { busy = false; uploadProgress = null } }
                 }
             }
         }
@@ -170,10 +184,18 @@ class MainActivity : ComponentActivity() {
             } else if (playerEntry != null) PlayerScreen(playerEntry!!)
             else if (preview != null) PreviewScreen(preview!!, previewText, context)
             else {
-                Text(if (currentPath == "/") "所有桶" else currentPath, style = MaterialTheme.typography.titleMedium, modifier = Modifier.testTag("currentDirectory").clickable { action = "goto"; input = currentPath })
+                val pathParts = currentPath.trim('/').split('/').filter { it.isNotEmpty() }
+                Row(Modifier.fillMaxWidth().testTag("currentDirectory").horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    Text("所有桶", modifier = Modifier.clickable { load("/") }, style = MaterialTheme.typography.titleMedium)
+                    pathParts.forEachIndexed { index, part ->
+                        Text(" / ", style = MaterialTheme.typography.titleMedium)
+                        Text(part, modifier = Modifier.clickable { load("/" + pathParts.take(index + 1).joinToString("/")) }, maxLines = 1, style = MaterialTheme.typography.titleMedium)
+                    }
+                    TextButton(onClick = { action = "goto"; input = currentPath }) { Text("跳转") }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(filter, { filter = it }, label = { Text("搜索当前目录") }, singleLine = true, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { sortByName = !sortByName }) { Text(if (sortByName) "名称↑" else "时间↓") }
+                    TextButton(onClick = { sortMode = (sortMode + 1) % 3 }) { Text(listOf("名称↑", "修改时间↓", "大小↓")[sortMode]) }
                 }
                 Row {
                     TextButton(onClick = { load() }) { Text("刷新") }
@@ -188,7 +210,7 @@ class MainActivity : ComponentActivity() {
                 if (currentPath != "/") TextButton(onClick = { load(ApiClient.parent(currentPath)) }) { Text("‹ 返回上一级") }
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { load() }) { Text("重试") } }
-                val visible = entries.filter { it.name.contains(filter, ignoreCase = true) }.let { if (sortByName) it.sortedBy { e -> e.name.lowercase() } else it.sortedByDescending { e -> e.modTime } }
+                val visible = entries.filter { it.name.contains(filter, ignoreCase = true) }.let { list -> when (sortMode) { 0 -> list.sortedBy { e -> e.name.lowercase() }; 1 -> list.sortedByDescending { e -> e.modTime }; else -> list.sortedByDescending { e -> e.size } } }
                 if (!loading && visible.isEmpty() && message == null) Text(if (filter.isBlank()) "此目录为空" else "没有匹配的条目")
                 LazyColumn(Modifier.weight(1f)) {
                     items(visible, key = { it.path }) { entry ->
@@ -227,7 +249,7 @@ class MainActivity : ComponentActivity() {
         )
 
         if (selected != null && action == null) AlertDialog(onDismissRequest = { selected = null }, title = { Text(selected!!.name) }, text = { Text("${if (selected!!.isDir) "目录" else "${selected!!.contentType.ifBlank { "文件" }} · ${formatSize(selected!!.size)}"}\n修改时间：${selected!!.modTime}\n${selected!!.path}") }, confirmButton = { Row {
-            TextButton(onClick = { action = "rename"; input = selected!!.name }) { Text("重命名") }; TextButton(onClick = { action = "move"; input = ApiClient.parent(selected!!.path).trimEnd('/') }) { Text("移动") }; TextButton(onClick = { action = "delete" }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            TextButton(onClick = { action = "rename"; input = selected!!.name }) { Text("重命名") }; TextButton(onClick = { beginMove(selected!!) }) { Text("移动") }; TextButton(onClick = { action = "delete" }) { Text("删除", color = MaterialTheme.colorScheme.error) }
         } }, dismissButton = { TextButton(onClick = { selected = null }) { Text("关闭") } })
 
         if (pendingPlayback != null) AlertDialog(onDismissRequest = { pendingPlayback = null }, title = { Text("继续播放？") }, text = { Text("检测到此文件上次播放到 ${formatDuration(pendingPlayback!!.resumeAt)}。当前服务地址、路径和 ETag 均匹配。") }, confirmButton = { TextButton(onClick = { val p = pendingPlayback!!; pendingPlayback = null; startPlayback(p.entry, p.head, true, p.resumeAt, p.generation) }) { Text("继续") } }, dismissButton = { TextButton(onClick = { val p = pendingPlayback!!; pendingPlayback = null; startPlayback(p.entry, p.head, p.canSeek, 0L, p.generation) }) { Text("从头播放") } })
@@ -235,20 +257,25 @@ class MainActivity : ComponentActivity() {
         if (action != null) {
             val kind = action!!
             AlertDialog(onDismissRequest = { action = null }, title = { Text(when (kind) { "rename" -> "重命名"; "move" -> "移动到目录"; "delete" -> "确认删除"; "mkdir" -> "新建目录"; "bucket" -> "新建桶"; "logout" -> "注销登录"; "goto" -> "跳转到路径"; else -> "服务设置" }) }, text = {
-                if (kind == "delete") Text("删除 ${selected?.name}？此操作不可撤销。")
+                if (kind == "delete") Text(if (selected?.isDir == true) "删除目录 ${selected?.name} 及其全部内容？此操作不可撤销。" else "删除 ${selected?.name}？此操作不可撤销。")
                 else if (kind == "settings") OutlinedTextField(input, { input = it }, label = { Text("服务地址") })
                 else if (kind == "goto") OutlinedTextField(input, { input = it }, label = { Text("绝对路径，如 /bucket/folder") })
-                else if (kind == "logout") Text("结束此服务的登录会话并关闭播放器。")
                 else if (kind == "move") Column {
-                    OutlinedTextField(input, { input = it }, label = { Text("目标目录完整路径") })
-                    TextButton(onClick = { input = ApiClient.parent(selected!!.path).trimEnd('/') }) { Text("当前父目录") }
-                    entries.filter { it.isDir && it.path != selected?.path }.forEach { directory -> TextButton(onClick = { input = directory.path }) { Text(directory.path) } }
+                    Text("目标：$movePath", style = MaterialTheme.typography.titleSmall)
+                    Row {
+                        TextButton(onClick = { movePath = "/"; loadMoveDirectories(selected!!) }) { Text("根目录") }
+                        TextButton(enabled = movePath != "/", onClick = { movePath = ApiClient.parent(movePath).ifBlank { "/" }; loadMoveDirectories(selected!!) }) { Text("上一级") }
+                        TextButton(onClick = { input = movePath }) { Text("移动到此处") }
+                    }
+                    moveDirectories.forEach { directory -> TextButton(onClick = { movePath = directory.path; loadMoveDirectories(selected!!) }) { Text("📁 ${directory.name}") } }
                 } else OutlinedTextField(input, { input = it }, label = { Text("名称") })
             }, confirmButton = { TextButton(enabled = !busy, onClick = {
                 busy = true; operationJob?.cancel()
                 operationJob = lifecycleScope.launch {
+                    val c = api
+                    val operationPage = pageGeneration
+                    val operationItem = itemGeneration
                     try {
-                        val c = api
                         when (kind) {
                             "rename" -> selected?.let { c?.rename(it, input) }
                             "move" -> selected?.let { c?.move(it, ApiClient.canonicalPath(input).trimEnd('/') + "/" + it.name) }
@@ -256,20 +283,48 @@ class MainActivity : ComponentActivity() {
                             "mkdir" -> c?.createDirectory(currentPath.trimEnd('/') + "/" + input)
                             "bucket" -> c?.createBucket(input)
                             "goto" -> { load(ApiClient.canonicalPath(input)); action = null; selected = null; busy = false; return@launch }
-                            "settings" -> { closePlayer(); itemJob?.cancel(); pageJob?.cancel(); api?.cookies?.clear(); api = null; loggedIn = false; entries = emptyList(); selected = null; preview = null; previewText = null; previewBytes = null; address = ApiClient.normalizeAddress(input).toString(); prefs.edit().putString("address", address).apply() }
+                            "settings" -> { closePlayer(); itemJob?.cancel(); pageJob?.cancel(); api?.cookies?.clear(); api = null; loggedIn = false; entries = emptyList(); selected = null; preview = null; previewText = null; previewBytes = null; currentPath = "/"; pendingPlayback = null; action = null; busy = false; address = ApiClient.normalizeAddress(input).toString(); prefs.edit().putString("address", address).apply() }
                             "logout" -> {
                                 closePlayer(); itemJob?.cancel(); pageJob?.cancel()
-                                try { c?.logout() } finally { api = null; loggedIn = false; entries = emptyList(); selected = null; preview = null; previewText = null; previewBytes = null }
+                                try { c?.logout() } finally { if (api === c) { api = null; loggedIn = false; entries = emptyList(); selected = null; preview = null; previewText = null; previewBytes = null; currentPath = "/"; action = null; busy = false } }
                             }
                         }
-                        selected = null; action = null; if (loggedIn) load()
+                        if (kind in setOf("rename", "move", "delete", "mkdir", "bucket") && (operationPage != pageGeneration || operationItem != itemGeneration)) return@launch
+                        if (api !== c) return@launch
+                        if (selected != null && preview?.path == selected?.path && kind in setOf("rename", "move", "delete")) clearPreview()
+                        selected = null; action = null
+                        if (loggedIn) load()
                     } catch (e: Exception) {
-                        message = e.message ?: "操作失败"
-                        if (e is ApiFailure && e.status in 409..412) { selected = null; load() }
-                        action = null
-                    } finally { busy = false }
+                        if (api !== c || operationPage != pageGeneration || operationItem != itemGeneration) return@launch
+                        val failure = e.message ?: "操作失败"
+                        if (e is ApiFailure && e.status in 409..412) {
+                            load(currentPath, preserveMessage = true)
+                            message = "条目已变化，列表已刷新；请重新选择并确认操作。$failure"
+                        } else message = failure
+                    } finally { if (api === c) busy = false }
                 }
-            }) { Text(if (kind == "delete") "删除" else "保存") } }, dismissButton = { TextButton(onClick = { action = null }) { Text("取消") } })
+            }) { Text(if (kind == "delete") "删除" else "保存", color = if (kind == "delete") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) } }, dismissButton = { TextButton(onClick = { action = null }) { Text("取消") } })
+        }
+    }
+
+    private fun beginMove(entry: Entry) {
+        movePath = ApiClient.parent(entry.path).trimEnd('/').ifBlank { "/" }
+        input = movePath
+        action = "move"
+        loadMoveDirectories(entry)
+    }
+
+    private fun loadMoveDirectories(source: Entry) {
+        val c = api ?: return
+        val generation = ++moveGeneration
+        movePickerJob?.cancel()
+        movePickerJob = lifecycleScope.launch {
+            try {
+                val listing = c.listing(movePath)
+                if (api === c && generation == moveGeneration && action == "move") {
+                    moveDirectories = listing.entries.filter { it.isDir && it.path != source.path && !(source.isDir && it.path.startsWith(source.path.trimEnd('/') + "/")) }
+                }
+            } catch (e: Exception) { if (api === c && generation == moveGeneration) message = e.message ?: "无法读取目标目录" }
         }
     }
 
@@ -283,8 +338,8 @@ class MainActivity : ComponentActivity() {
         if (!isText && !isImage) { message = "此类型没有应用内预览，可用下方外部应用打开"; return }
         val generation = ++itemGeneration; itemJob?.cancel()
         itemJob = lifecycleScope.launch {
+            val c = api ?: return@launch
             try {
-                val c = api ?: return@launch
                 val bytes = c.content(entry, if (isImage) 32 * 1024 * 1024 else 2 * 1024 * 1024)
                 if (api === c && generation == itemGeneration && preview?.path == entry.path) { if (isText) previewText = bytes.decodeUtf8Strict() else previewBytes = bytes }
             } catch (e: Exception) { if (api === c && generation == itemGeneration && preview?.path == entry.path) message = e.message ?: "预览失败" }
@@ -293,13 +348,14 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun PreviewScreen(entry: Entry, text: String?, context: android.content.Context) {
         var scale by remember(entry.path) { mutableFloatStateOf(1f) }; var offsetX by remember(entry.path) { mutableFloatStateOf(0f) }; var offsetY by remember(entry.path) { mutableFloatStateOf(0f) }
+        var showImageToolbar by remember(entry.path) { mutableStateOf(true) }
         val transform = rememberTransformableState { zoom, pan, _ -> scale = (scale * zoom).coerceIn(1f, 5f); offsetX += pan.x; offsetY += pan.y }
         Column(Modifier.fillMaxSize()) {
-            Row(verticalAlignment = Alignment.CenterVertically) { TextButton(onClick = { clearPreview() }) { Text("‹ 返回") }; Text(entry.name, Modifier.weight(1f), maxLines = 1); TextButton(onClick = { selected = entry }) { Text("管理") }; TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("打开/分享") } }
+            if (!entry.contentType.startsWith("image/") || showImageToolbar) Row(verticalAlignment = Alignment.CenterVertically) { TextButton(onClick = { clearPreview() }) { Text("‹ 返回") }; Text(entry.name, Modifier.weight(1f), maxLines = 1); TextButton(onClick = { selected = entry }) { Text("管理") }; TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("打开/分享") } }
             when {
-                entry.contentType.startsWith("image/") && previewBytes != null -> { val image = remember(entry.path, previewBytes) { previewBytes?.decodePreviewBitmap() }; if (image == null) Text("无法解码图片") else Image(image, entry.name, Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale, translationX = offsetX, translationY = offsetY).transformable(transform)) }
+                entry.contentType.startsWith("image/") && previewBytes != null -> { val image = remember(entry.path, previewBytes) { previewBytes?.decodePreviewBitmap() }; if (image == null) Text("无法解码图片") else Image(image, entry.name, Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale, translationX = offsetX, translationY = offsetY).transformable(transform).clickable { showImageToolbar = !showImageToolbar }) }
                 text != null -> verticalScrollText(text)
-                message != null -> Column(Modifier.padding(16.dp)) { Text(message!!, color = MaterialTheme.colorScheme.error); TextButton(onClick = { retryPreview(entry) }) { Text("重试") } }
+                message != null -> Column(Modifier.padding(16.dp)) { Text("${entry.contentType.ifBlank { "未知类型" }} · ${formatSize(entry.size)}", style = MaterialTheme.typography.bodyMedium); Text(message!!, color = MaterialTheme.colorScheme.error); TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("下载并用外部应用打开") } }
                 else -> CircularProgressIndicator(Modifier.padding(24.dp))
             }
         }
@@ -312,17 +368,19 @@ class MainActivity : ComponentActivity() {
         val c = api ?: return; itemJob?.cancel()
         itemJob = lifecycleScope.launch {
             try {
+                if (api !== c) return@launch
                 val file = File(cacheDir, "share-${entry.id}-${entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
                 c.downloadTo(entry, file)
+                if (api !== c) return@launch
                 val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.files", file)
                 startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, entry.contentType.ifBlank { "application/octet-stream" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-            } catch (e: Exception) { message = e.message ?: "下载或打开失败；请安装兼容应用后重试" }
+            } catch (e: Exception) { if (api === c) message = e.message ?: "下载或打开失败；请安装兼容应用后重试" }
         }
     }
 
     @Composable private fun PlayerScreen(entry: Entry) {
         var position by remember(entry.path) { mutableLongStateOf(player?.currentPosition ?: 0L) }
-        val duration = player?.duration?.takeIf { it > 0 } ?: 0L
+        val duration = playbackDuration
         LaunchedEffect(player) {
             while (true) { position = player?.currentPosition ?: 0L; kotlinx.coroutines.delay(500) }
         }
@@ -333,12 +391,30 @@ class MainActivity : ComponentActivity() {
                 TextButton(onClick = { toggleFullscreen() }) { Text(if (fullscreen) "退出全屏" else "全屏 / 旋转") }
             }
             AndroidView(factory = { ctx -> PlayerView(ctx).apply { player = this@MainActivity.player; useController = false } }, update = { it.player = player }, modifier = Modifier.fillMaxWidth().weight(1f))
+            Text("${formatDuration(position)} / ${formatDuration(duration)}", Modifier.padding(horizontal = 12.dp))
+            if (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_IDLE) {
+                Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Text(if (playbackState == Player.STATE_IDLE) "正在连接媒体…" else "缓冲中…", Modifier.padding(start = 8.dp)) }
+            }
             if (canSeek && duration > 0) Slider(value = position.coerceIn(0, duration).toFloat(), onValueChange = { player?.seekTo(it.toLong()) }, valueRange = 0f..duration.toFloat())
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { player?.let { if (it.isPlaying) it.pause() else it.play() } }) { Text(if (player?.isPlaying == true) "暂停" else "播放") }
+                TextButton(onClick = { player?.let { if (it.isPlaying) it.pause() else it.play() } }) { Text(if (playbackIsPlaying) "暂停" else "播放") }
                 Text(if (canSeek) "已验证 Range/206 · 可拖动进度" else "顺序播放 · seek 与恢复已禁用", Modifier.padding(12.dp))
             }
-            message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { play(entry, true) }) { Text("重试") } }
+            message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { retryPlayback(entry) }) { Text("重试") } }
+        }
+    }
+
+    private fun retryPlayback(entry: Entry) {
+        val c = api ?: return
+        val generation = ++itemGeneration
+        itemJob?.cancel()
+        itemJob = lifecycleScope.launch {
+            try {
+                val refreshed = c.listing(ApiClient.parent(entry.path)).entries.firstOrNull { ApiClient.canonicalPath(it.path) == ApiClient.canonicalPath(entry.path) }
+                if (api !== c || generation != itemGeneration) return@launch
+                if (refreshed == null) { closePlayer(); message = "条目已删除或移动，请返回刷新目录" }
+                else { playerEntry = refreshed; play(refreshed, true) }
+            } catch (e: Exception) { if (api === c && generation == itemGeneration) message = e.message ?: "刷新媒体条目失败" }
         }
     }
 
@@ -347,6 +423,7 @@ class MainActivity : ComponentActivity() {
         val generation = ++itemGeneration; itemJob?.cancel()
         itemJob = lifecycleScope.launch {
             val c = api ?: return@launch
+            if (!foreground) return@launch
             player?.release(); player = null; playerEntry = entry; message = null; canSeek = false
             try {
                 val head = c.head(entry); val range = c.probeRange(entry, head).supportsRange
@@ -359,20 +436,39 @@ class MainActivity : ComponentActivity() {
 
     private fun startPlayback(entry: Entry, head: HeadInfo, range: Boolean, position: Long, generation: Long) {
         val c = api ?: return
+        if (!foreground) return
         if (api !== c || generation != itemGeneration || playerEntry?.path != entry.path) return
         if (position > 0 && !range) return
         player?.release(); player = null; canSeek = range; playbackEnded = false
-        val factory = OkHttpDataSource.Factory(c.http).setUserAgent("GulUDrive-Android").setDefaultRequestProperties(mapOf("If-Range" to head.etag))
+        playbackState = Player.STATE_IDLE; playbackIsPlaying = false; playbackDuration = 0L
+        val mediaHttp = c.http.newBuilder().addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val response = chain.proceed(request)
+            val expected = request.header("If-Range")
+            val changed = expected != null && response.code in 200..206 && response.header("ETag") != expected
+            val invalidRange = request.header("Range") != null && response.code in 200..206 && response.code != 206
+            if (changed || invalidRange) {
+                response.close()
+                throw IOException("媒体版本或 Range 已变化，请刷新条目后重新打开")
+            }
+            response
+        }.build()
+        val factory = OkHttpDataSource.Factory(mediaHttp).setUserAgent("GulUDrive-Android").setDefaultRequestProperties(mapOf("If-Range" to head.etag))
         player = ExoPlayer.Builder(this).setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(factory)).build().also { exo ->
             exo.setMediaItem(MediaItem.Builder().setUri(c.mediaUrl(entry).toString()).setMimeType(entry.contentType).build())
             exo.addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) { if (api === c && player === exo) playbackIsPlaying = isPlaying }
+                override fun onPlaybackStateChanged(playbackState: Int) { if (api === c && player === exo) { this@MainActivity.playbackState = playbackState; playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L; if (playbackState == Player.STATE_ENDED) playbackEnded = true } }
+                override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) { if (api === c && player === exo) playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L }
                 override fun onPlayerError(error: PlaybackException) {
                     if (api !== c || player !== exo) return
 
+                    val changedMedia = generateSequence<Throwable>(error) { it.cause }.any { it.message?.contains("媒体版本或 Range 已变化") == true }
                     val status = generateSequence<Throwable>(error) { it.cause }
                         .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
                         .firstOrNull()?.responseCode
                     message = when {
+                        changedMedia -> "媒体版本已变化，请刷新条目后重新打开"
                         status == 401 -> "登录已失效，请重新登录"
                         status == 403 -> "服务拒绝访问此媒体"
                         status == 404 || status == 416 -> "媒体条目或范围已变化，请刷新后重新打开"
@@ -381,7 +477,7 @@ class MainActivity : ComponentActivity() {
                         else -> "播放失败：${error.errorCodeName}；格式或设备解码器可能不支持"
                     }
                 }
-                override fun onPlaybackStateChanged(playbackState: Int) { if (api === c && player === exo && playbackState == Player.STATE_ENDED) playbackEnded = true }
+
             })
             exo.setAudioAttributes(AudioAttributes.DEFAULT, true)
             exo.prepare(); if (range && position > 0) exo.seekTo(position); exo.playWhenReady = true
@@ -403,7 +499,16 @@ class MainActivity : ComponentActivity() {
         active?.release(); player = null; playerEntry = null; canSeek = false
     }
 
+    override fun onStart() {
+        super.onStart()
+        foreground = true
+    }
+
     override fun onStop() {
+        foreground = false
+        itemGeneration++
+        itemJob?.cancel()
+        pendingPlayback = null
         player?.pause()
         val e = playerEntry; val c = api; val active = player
         if (e != null && c != null && active != null) prefs.edit().putLong(positionKey(c, e, e.etag), if (playbackEnded) 0L else active.currentPosition).apply()
@@ -413,8 +518,19 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable private fun GulUDriveTheme(content: @Composable () -> Unit) {
-    val dark = androidx.compose.foundation.isSystemInDarkTheme(); val green = androidx.compose.ui.graphics.Color(0xFF2E7D32)
-    MaterialTheme(colorScheme = if (dark) darkColorScheme(primary = androidx.compose.ui.graphics.Color(0xFF9BD49F), secondary = green) else lightColorScheme(primary = green, secondary = androidx.compose.ui.graphics.Color(0xFF4F6F52)), content = content)
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val green = androidx.compose.ui.graphics.Color(0xFF22664E)
+    val colors = if (dark) darkColorScheme(
+        primary = androidx.compose.ui.graphics.Color(0xFF9BD9B7), onPrimary = androidx.compose.ui.graphics.Color(0xFF003826),
+        secondary = androidx.compose.ui.graphics.Color(0xFFB4CCB9), background = androidx.compose.ui.graphics.Color(0xFF101914),
+        onBackground = androidx.compose.ui.graphics.Color(0xFFDCE8DE), surface = androidx.compose.ui.graphics.Color(0xFF18231C),
+        onSurface = androidx.compose.ui.graphics.Color(0xFFDCE8DE)
+    ) else lightColorScheme(
+        primary = green, onPrimary = androidx.compose.ui.graphics.Color.White, secondary = androidx.compose.ui.graphics.Color(0xFF4F6F5A),
+        background = androidx.compose.ui.graphics.Color(0xFFF5F8F5), onBackground = androidx.compose.ui.graphics.Color(0xFF17251B),
+        surface = androidx.compose.ui.graphics.Color.White, onSurface = androidx.compose.ui.graphics.Color(0xFF17251B)
+    )
+    MaterialTheme(colorScheme = colors, content = content)
 }
 
 private fun displayName(resolver: ContentResolver, uri: Uri): String = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else "upload.bin" } ?: "upload.bin"

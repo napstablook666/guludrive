@@ -7,8 +7,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.fetchSemanticsNodes
+import androidx.compose.ui.test.performTextReplacement
 import java.util.concurrent.TimeUnit
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -26,6 +25,7 @@ class LaunchTest {
     @Before
     fun startFixture() {
         server = MockWebServer()
+        composeRule.activity.getSharedPreferences("guludrive", 0).edit().clear().commit()
         server.start()
     }
 
@@ -50,9 +50,9 @@ class LaunchTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody(directoryJson()))
         server.enqueue(MockResponse().setResponseCode(200).setBody("hello fixture"))
 
-        composeRule.onNodeWithTag("serviceAddress").performTextInput(server.url("/").toString())
-        composeRule.onNodeWithTag("username").performTextInput("fixture")
-        composeRule.onNodeWithTag("password").performTextInput("test-pass")
+        composeRule.onNodeWithTag("serviceAddress").performTextReplacement(server.url("/").toString())
+        composeRule.onNodeWithTag("username").performTextReplacement("fixture")
+        composeRule.onNodeWithTag("password").performTextReplacement("test-pass")
         composeRule.onNodeWithTag("connectButton").performClick()
 
         composeRule.waitUntil(5_000) {
@@ -95,9 +95,9 @@ class LaunchTest {
         server.enqueue(MockResponse().setResponseCode(206).addHeader("Content-Range", "bytes 0-0/128").addHeader("ETag", "\"12-4\"").setBody("x"))
         server.enqueue(MockResponse().setResponseCode(206).addHeader("Content-Range", "bytes 0-127/128").addHeader("ETag", "\"12-4\"").setBody("x".repeat(128)))
 
-        composeRule.onNodeWithTag("serviceAddress").performTextInput(server.url("/").toString())
-        composeRule.onNodeWithTag("username").performTextInput("fixture")
-        composeRule.onNodeWithTag("password").performTextInput("test-pass")
+        composeRule.onNodeWithTag("serviceAddress").performTextReplacement(server.url("/").toString())
+        composeRule.onNodeWithTag("username").performTextReplacement("fixture")
+        composeRule.onNodeWithTag("password").performTextReplacement("test-pass")
         composeRule.onNodeWithTag("connectButton").performClick()
         composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("bucket").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithText("bucket").performClick()
