@@ -68,6 +68,15 @@ class CloudPlaybackTest {
         }
         compose.waitUntil(30_000) { positionSeconds() >= 64 }
         capture("seek-after-authenticated-206")
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        awaitText("重试")
+        compose.onNodeWithText("重试").performClick()
+        awaitFirstFrame()
+        compose.waitUntil(30_000) { positionSeconds() >= 64 }
+        assertTrue("same-ETag foreground recovery must retain the saved seek position", positionSeconds() >= 64)
+        assertTrue(fixture.observations.any { it.logicalPath == "/bucket/range.mp4" && it.method == "GET" && it.status == 206 && it.authenticated && rangeStart(it.range) > 1_000_000 })
+        capture("background-recovery-keeps-seek-position")
         val headCount = fixture.observations.count { it.method == "HEAD" }
         compose.onNodeWithTag("fullscreenToggle").performClick()
         compose.waitUntil(10_000) { compose.activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
