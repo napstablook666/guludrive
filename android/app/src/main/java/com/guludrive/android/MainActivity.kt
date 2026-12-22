@@ -159,7 +159,7 @@ class MainActivity : ComponentActivity() {
             val kind = action!!
             AlertDialog(onDismissRequest = { action = null }, title = { Text(when (kind) { "rename" -> "重命名"; "move" -> "移动到目录"; "delete" -> "确认删除"; "mkdir" -> "新建目录"; "bucket" -> "新建桶"; "logout" -> "注销登录"; else -> "服务设置" }) }, text = {
                 if (kind == "delete") Text(if (selected?.isDir == true) "删除目录 ${selected?.name} 及其全部内容？此操作不可撤销。" else "删除 ${selected?.name}？此操作不可撤销。")
-                else if (kind == "settings") OutlinedTextField(address, { input = it }, label = { Text("服务地址") })
+                else if (kind == "settings") OutlinedTextField(input, { input = it }, label = { Text("服务地址") })
                 else if (kind == "logout") Text("结束此服务的登录会话。")
                 else OutlinedTextField(input, { input = it }, label = { Text(if (kind == "move") "目标目录完整路径" else "名称") })
             }, confirmButton = { TextButton(onClick = {
