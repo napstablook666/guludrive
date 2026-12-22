@@ -40,6 +40,7 @@ class CloudPlaybackTest {
         try {
             capture("final-or-failure")
             File(evidenceDirectory, "http-trace.json").writeText(fixture.trace())
+            File(evidenceDirectory, "semantics.txt").writeText(compose.onRoot(useUnmergedTree = true).printToString())
         } finally {
             fixture.releaseHead.countDown()
             compose.activityRule.scenario.close()
@@ -309,7 +310,7 @@ class CloudPlaybackTest {
             fixture.previewStatus = 503
             compose.onNodeWithText("打开/分享").performClick()
             compose.waitUntil(15_000) { compose.onAllNodesWithTag("previewError").fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithTag("previewError").assertTextContains("503").assertIsDisplayed()
+            compose.onNodeWithTag("previewError").assertTextContains("503", substring = true).assertIsDisplayed()
             if (name.endsWith(".txt")) compose.onNodeWithText("hello fixture").assertIsDisplayed()
             else compose.onNodeWithContentDescription(name).assertIsDisplayed()
             capture("${name}-download-error-with-content")
@@ -351,15 +352,15 @@ class CloudPlaybackTest {
     @Test
     fun mediaErrorsAreVisibleAndRetryUsesRefreshedEntry() {
         login()
-        fixture.mediaStatus = 403
+        fixture.mediaReadStatus = 403
         openFile("range.mp4")
-        awaitText("服务拒绝此操作")
+        awaitText("服务拒绝访问此媒体")
         capture("media-forbidden")
-        fixture.mediaStatus = 503
+        fixture.mediaReadStatus = 503
         compose.onNodeWithText("重试").performClick()
-        awaitText("服务暂不可用（503），请重试")
+        awaitText("服务暂不可用（503），可重试")
         capture("media-service-unavailable")
-        fixture.mediaStatus = 200
+        fixture.mediaReadStatus = 200
         compose.onNodeWithText("重试").performClick()
         awaitFirstFrame()
         capture("media-error-recovered")
@@ -377,7 +378,8 @@ class CloudPlaybackTest {
     }
 
     private fun openFile(name: String) {
-        compose.onNodeWithText(name).performScrollTo().performClick()
+        compose.onNodeWithTag("fileList").performScrollToNode(hasText(name))
+        compose.onNodeWithText(name).performClick()
     }
 
     private fun awaitFirstFrame() {

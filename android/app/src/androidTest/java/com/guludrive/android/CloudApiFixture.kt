@@ -26,6 +26,7 @@ class CloudApiFixture : AutoCloseable {
     @Volatile var expired = false
     @Volatile var expireOnMediaRead = false
     @Volatile var mediaStatus = 200
+    @Volatile var mediaReadStatus = 200
     @Volatile var delayHead = false
     @Volatile var invalidMediaRange = false
     @Volatile var mediaVersion = 1L
@@ -76,9 +77,12 @@ class CloudApiFixture : AutoCloseable {
             observations += Observation(method, route, url.queryParameter("path"), request.getHeader("Range"), request.getHeader("If-Range"), authenticated, code, response.headers["ETag"], response.headers["Content-Range"])
             return response.setResponseCode(code)
         }
-        fun json(body: JSONObject, code: Int = 200): MockResponse = result(
-            MockResponse().addHeader("Content-Type", "application/json").setBody(body.toString()), code
-        )
+        fun json(body: JSONObject, code: Int = 200): MockResponse {
+            val response = MockResponse().addHeader("Content-Type", "application/json")
+            if (method == "HEAD") response.addHeader("Content-Length", body.toString().toByteArray().size)
+            else response.setBody(body.toString())
+            return result(response, code)
+        }
         fun failure(code: Int) = json(JSONObject().put("error", "Fixture HTTP $code"), code)
 
         if (method !in listOf("GET", "HEAD") && request.getHeader("X-GuluDrive-Request") != "1") return failure(403)
@@ -150,6 +154,7 @@ class CloudApiFixture : AutoCloseable {
         if (method == "HEAD") return result(response.addHeader("Content-Length", data.size))
         val range = request.getHeader("Range")
         if (video && expireOnMediaRead && range != "bytes=0-0") { expired = true; return failure(401) }
+        if (video && mediaReadStatus != 200 && range != "bytes=0-0") return failure(mediaReadStatus)
         if (!sequential && range != null && (request.getHeader("If-Range") == null || request.getHeader("If-Range") == entry.etag)) {
             val bounds = Regex("bytes=(\\d+)-(\\d*)").matchEntire(range) ?: return failure(416)
             val start = bounds.groupValues[1].toInt()

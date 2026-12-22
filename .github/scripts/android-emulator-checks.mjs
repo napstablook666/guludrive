@@ -31,7 +31,7 @@ function capture(command, args, filename) {
 }
 
 spawnSync('adb', ['logcat', '-c'], { stdio: 'inherit' });
-const tests = spawnSync('gradle', ['--no-daemon', '-p', 'android', 'connectedDebugAndroidTest'], { stdio: 'inherit' });
+const tests = spawnSync('gradle', ['--no-daemon', '-p', 'android', 'connectedDebugAndroidTest', '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true'], { stdio: 'inherit' });
 
 // Collect while emulator-runner still owns a running device, even if tests fail.
 // Individual tests save screenshots before their Activity closes and in @After.
@@ -41,7 +41,8 @@ const screenshots = spawnSync('adb', [
 capture('adb', ['exec-out', 'screencap', '-p'], 'after-instrumentation.png');
 capture('adb', ['logcat', '-d', '-t', '20000'], 'logcat.txt');
 capture('adb', ['shell', 'dumpsys', 'package', 'com.guludrive.android.debug'], 'installed-package.txt');
-capture('adb', ['shell', 'dumpsys', 'media.codec'], 'media-codecs.txt');
+capture('adb', ['shell', 'dumpsys', 'media.player'], 'media-player.txt');
+capture('adb', ['shell', 'dumpsys', 'media.metrics'], 'media-metrics.txt');
 writeFileSync(resolve(evidence, 'execution.json'), JSON.stringify({
   instrumentationExitCode: tests.status,
   instrumentationError: tests.error?.message,

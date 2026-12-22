@@ -251,7 +251,7 @@ class MainActivity : ComponentActivity() {
                 message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { load() }) { Text("重试") } }
                 val visible = entries.filter { it.name.contains(filter, ignoreCase = true) }.let { list -> when (sortMode) { 0 -> list.sortedBy { e -> e.name.lowercase() }; 1 -> list.sortedByDescending { e -> e.modTime }; else -> list.sortedByDescending { e -> e.size } } }
                 if (!loading && visible.isEmpty() && message == null) Text(if (filter.isBlank()) "此目录为空" else "没有匹配的条目")
-                LazyColumn(Modifier.weight(1f)) {
+                LazyColumn(Modifier.weight(1f).testTag("fileList")) {
                     items(visible, key = { it.path }) { entry ->
                         Row(Modifier.fillMaxWidth().clickable { open(entry) }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(if (entry.isDir) "▰" else glyph(entry), modifier = Modifier.padding(end = 12.dp))
