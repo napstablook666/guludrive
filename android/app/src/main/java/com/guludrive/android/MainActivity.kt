@@ -15,6 +15,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
@@ -49,6 +50,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+
+internal data class PlaybackEvidence(
+    val state: Int,
+    val isPlaying: Boolean,
+    val positionMs: Long,
+    val renderedPositionUs: Long
+)
 
 private data class PendingPlayback(val entry: Entry, val head: HeadInfo, val canSeek: Boolean, val resumeAt: Long, val generation: Long)
 
@@ -97,6 +105,7 @@ class MainActivity : ComponentActivity() {
     private var playbackIsPlaying by mutableStateOf(false)
     private var playbackDuration by mutableLongStateOf(0L)
     private var firstFrameShown by mutableStateOf(false)
+    @Volatile private var renderedVideoPositionUs = -1L
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         foreground = true
@@ -145,6 +154,7 @@ class MainActivity : ComponentActivity() {
         var setupUser by remember { mutableStateOf("") }
         var setupPassword by remember { mutableStateOf("") }
         var setupConfirmPassword by remember { mutableStateOf("") }
+        LaunchedEffect(action) { dialogError = null }
 
         val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null && !busy) {
@@ -272,7 +282,7 @@ class MainActivity : ComponentActivity() {
 
         if (action != null) {
             val kind = action!!
-            AlertDialog(onDismissRequest = { action = null }, title = { Text(when (kind) { "rename" -> "重命名"; "move" -> "移动到目录"; "delete" -> "确认删除"; "mkdir" -> "新建目录"; "bucket" -> "新建桶"; "logout" -> "注销登录"; "goto" -> "跳转到路径"; else -> "服务设置" }) }, text = {
+            AlertDialog(onDismissRequest = { action = null }, title = { Text(when (kind) { "rename" -> "重命名"; "move" -> "移动到目录"; "delete" -> "确认删除"; "mkdir" -> "新建目录"; "bucket" -> "新建桶"; "logout" -> "注销登录"; "goto" -> "跳转到路径"; else -> "服务设置" }) }, text = { Column {
                 if (kind == "delete") Text(if (selected?.isDir == true) "删除目录 ${selected?.name} 及其全部内容？此操作不可撤销。" else "删除 ${selected?.name}？此操作不可撤销。")
                 else if (kind == "settings") OutlinedTextField(input, { input = it }, label = { Text("服务地址") })
                 else if (kind == "goto") OutlinedTextField(input, { input = it }, label = { Text("绝对路径，如 /bucket/folder") })
@@ -294,8 +304,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     } else OutlinedTextField(input, { input = it }, label = { Text("名称") })
-                dialogError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            }, confirmButton = { TextButton(enabled = !busy, onClick = {
+                dialogError?.let { Text(it, Modifier.testTag("managementError"), color = MaterialTheme.colorScheme.error) }
+            } }, confirmButton = { TextButton(enabled = !busy && (kind != "move" || (!moveLoading && moveError == null)), onClick = {
                 busy = true; dialogError = null; operationJob?.cancel()
                 operationJob = lifecycleScope.launch {
                     val c = api
@@ -304,9 +314,9 @@ class MainActivity : ComponentActivity() {
                     try {
                         when (kind) {
                             "rename" -> selected?.let { c?.rename(it, input) }
-                            "move" -> selected?.let { c?.move(it, ApiClient.canonicalPath(input).trimEnd('/') + "/" + it.name) }
+                            "move" -> selected?.let { c?.move(it, ApiClient.canonicalPath(movePath).trimEnd('/') + "/" + it.name) }
                             "delete" -> selected?.let { c?.delete(it) }
-                            "mkdir" -> c?.createDirectory(currentPath.trimEnd('/') + "/" + input)
+                            "mkdir" -> c?.createDirectory(currentPath.trimEnd('/') + "/" + ApiClient.validateBasename(input))
                             "bucket" -> c?.createBucket(input)
                             "goto" -> { load(ApiClient.canonicalPath(input)); action = null; selected = null; busy = false; return@launch }
                             "settings" -> { closePlayer(); itemJob?.cancel(); pageJob?.cancel(); api?.cookies?.clear(); api = null; loggedIn = false; entries = emptyList(); selected = null; preview = null; previewText = null; previewBytes = null; currentPath = "/"; pendingPlayback = null; action = null; busy = false; address = ApiClient.normalizeAddress(input).toString(); prefs.edit().putString("address", address).apply() }
@@ -393,7 +403,7 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize()) {
             if (!entry.contentType.startsWith("image/") || showImageToolbar) Row(verticalAlignment = Alignment.CenterVertically) { TextButton(onClick = { clearPreview() }) { Text("‹ 返回") }; Text(entry.name, Modifier.weight(1f), maxLines = 1); TextButton(onClick = { selected = entry; dialogError = null }) { Text("管理") }; TextButton(onClick = { retryPreview(entry) }) { Text("重试") }; TextButton(onClick = { shareEntry(entry, context) }) { Text("打开/分享") } }
             previewError?.let { error ->
-                Text(error, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
+                Text(error, Modifier.padding(horizontal = 16.dp).testTag("previewError"), color = MaterialTheme.colorScheme.error)
                 Row(Modifier.padding(horizontal = 16.dp)) {
                     TextButton(onClick = { retryPreview(entry) }) { Text("重试") }
                     TextButton(onClick = { shareEntry(entry, context) }) { Text("下载并用外部应用打开") }
@@ -466,7 +476,7 @@ class MainActivity : ComponentActivity() {
                 val refreshed = c.listing(ApiClient.parent(entry.path)).entries.firstOrNull { ApiClient.canonicalPath(it.path) == ApiClient.canonicalPath(entry.path) }
                 if (api !== c || generation != itemGeneration) return@launch
                 if (refreshed == null) { closePlayer(); message = "条目已删除或移动，请返回刷新目录" }
-                else { playerEntry = refreshed; play(refreshed, true) }
+                else play(refreshed, true)
             } catch (e: Exception) { if (api === c && generation == itemGeneration) message = e.message ?: "刷新媒体条目失败" }
         }
     }
@@ -494,6 +504,7 @@ class MainActivity : ComponentActivity() {
         if (position > 0 && !range) return
         player?.release(); player = null; canSeek = range; playbackEnded = false
         playbackState = Player.STATE_IDLE; playbackIsPlaying = false; playbackDuration = 0L; firstFrameShown = false
+        renderedVideoPositionUs = -1L
         val mediaHttp = c.http.newBuilder().addNetworkInterceptor { chain ->
             val request = chain.request()
             val response = chain.proceed(request)
@@ -537,10 +548,20 @@ class MainActivity : ComponentActivity() {
                 }
 
             })
+            exo.setVideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
+                renderedVideoPositionUs = presentationTimeUs
+            }
             exo.setAudioAttributes(AudioAttributes.DEFAULT, true)
             exo.prepare(); if (range && position > 0) exo.seekTo(position); exo.playWhenReady = true
         }
     }
+
+    internal fun playbackEvidence(): PlaybackEvidence = PlaybackEvidence(
+        player?.playbackState ?: Player.STATE_IDLE,
+        player?.isPlaying == true,
+        player?.currentPosition ?: 0L,
+        renderedVideoPositionUs
+    )
 
     private fun positionKey(c: ApiClient, entry: Entry, etag: String): String = "position:${c.canonicalAddress}:${ApiClient.canonicalPath(entry.path)}:$etag"
     private fun toggleFullscreen() {

@@ -31,6 +31,8 @@ class CloudApiFixture : AutoCloseable {
     @Volatile var mediaVersion = 1L
     @Volatile var conflictNextWrite = false
     @Volatile var uploadStatus = 201
+    @Volatile var previewStatus = 200
+    @Volatile var writeStatus = 200
     val headArrived = CountDownLatch(1)
     val releaseHead = CountDownLatch(1)
     private val entries = linkedMapOf<String, Entry>()
@@ -90,6 +92,9 @@ class CloudApiFixture : AutoCloseable {
             expired = true
             return json(JSONObject().put("ok", true))
         }
+        if (route == "/api/move" || (route == "/api/files" && method == "DELETE")) {
+            if (writeStatus != 200) return failure(writeStatus)
+        }
         if (route == "/api/buckets") return json(JSONObject().put("buckets", JSONArray().put(JSONObject().put("id", 1).put("name", "bucket"))))
         if (route == "/api/move") {
             val body = JSONObject(request.body.readUtf8())
@@ -132,6 +137,7 @@ class CloudApiFixture : AutoCloseable {
         if (route != "/api/file") return failure(404)
         val entry = mediaEntry(path) ?: entries[path] ?: return failure(404)
         val video = entry.contentType.startsWith("video/")
+        if (!video && previewStatus != 200) return failure(previewStatus)
         if (video && mediaStatus != 200) return failure(mediaStatus)
         if (method == "HEAD" && video && delayHead) {
             headArrived.countDown()

@@ -7,7 +7,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
+import androidx.media3.common.Player
 import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -67,6 +69,7 @@ class CloudPlaybackTest {
             }
         }
         compose.waitUntil(30_000) { positionSeconds() >= 64 }
+        awaitRenderedPlayback("seek-rendered-ready", minimumSeconds = 64)
         capture("seek-after-authenticated-206")
         compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
         compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
@@ -74,6 +77,7 @@ class CloudPlaybackTest {
         compose.onNodeWithText("重试").performClick()
         awaitFirstFrame()
         compose.waitUntil(30_000) { positionSeconds() >= 64 }
+        awaitRenderedPlayback("background-recovery-rendered-ready", minimumSeconds = 64)
         assertTrue("same-ETag foreground recovery must retain the saved seek position", positionSeconds() >= 64)
         assertTrue(fixture.observations.any { it.logicalPath == "/bucket/range.mp4" && it.method == "GET" && it.status == 206 && it.authenticated && rangeStart(it.range) > 1_000_000 })
         capture("background-recovery-keeps-seek-position")
@@ -94,6 +98,7 @@ class CloudPlaybackTest {
         compose.onNodeWithText("继续", useUnmergedTree = true).performClick()
         awaitFirstFrame()
         compose.waitUntil(30_000) { positionSeconds() >= 64 }
+        awaitRenderedPlayback("saved-position-rendered-ready", minimumSeconds = 64)
         capture("resumed-at-saved-position")
         back()
         fixture.mediaVersion = 2L
@@ -103,6 +108,7 @@ class CloudPlaybackTest {
         awaitFirstFrame()
         compose.onNodeWithText("继续播放？").assertDoesNotExist()
         assertTrue("new ETag must start at the beginning", positionSeconds() < 15)
+        awaitRenderedPlayback("new-etag-rendered-ready", minimumSeconds = 0)
         capture("new-etag-starts-from-zero")
         assertTrue(fixture.observations.filter { it.path == "/api/file" }.all { it.authenticated })
     }
@@ -270,6 +276,60 @@ class CloudPlaybackTest {
     }
 
     @Test
+    fun retryAfterEtagChangeDoesNotSaveTheOldPositionUnderTheNewVersion() {
+        login()
+        openFile("range.mp4")
+        awaitFirstFrame()
+        compose.onNodeWithTag("seekSlider").performSemanticsAction(SemanticsActions.SetProgress) { setProgress ->
+            assertTrue(setProgress(65_000f))
+        }
+        awaitRenderedPlayback("old-version-before-retry", minimumSeconds = 64)
+        fixture.mediaVersion = 2L
+        fixture.invalidMediaRange = true
+        compose.onNodeWithTag("seekSlider").performSemanticsAction(SemanticsActions.SetProgress) { setProgress ->
+            assertTrue(setProgress(80_000f))
+        }
+        awaitText("媒体版本已变化，请刷新条目后重新打开")
+        fixture.invalidMediaRange = false
+        compose.onNodeWithText("重试").performClick()
+        awaitFirstFrame()
+        assertTrue("retry of a new ETag must start at zero", positionSeconds() < 15)
+        awaitRenderedPlayback("retry-new-etag-from-zero", minimumSeconds = 0)
+        capture("retry-new-etag-from-zero")
+    }
+
+    @Test
+    fun loadedPreviewsKeepDownloadAndManagementErrorsVisible() {
+        login()
+        for (name in listOf("readme.txt", "cover.png")) {
+            openFile(name)
+            if (name.endsWith(".txt")) awaitText("hello fixture") else {
+                compose.waitUntil(15_000) { compose.onAllNodesWithContentDescription(name).fetchSemanticsNodes().isNotEmpty() }
+            }
+            fixture.previewStatus = 503
+            compose.onNodeWithText("打开/分享").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithTag("previewError").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("previewError").assertTextContains("503").assertIsDisplayed()
+            if (name.endsWith(".txt")) compose.onNodeWithText("hello fixture").assertIsDisplayed()
+            else compose.onNodeWithContentDescription(name).assertIsDisplayed()
+            capture("${name}-download-error-with-content")
+            fixture.previewStatus = 200
+            compose.onNodeWithText("管理").performClick()
+            compose.onNodeWithText("重命名").performClick()
+            fixture.writeStatus = 403
+            compose.onNodeWithText("保存").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithTag("managementError").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("managementError").assertTextContains("服务拒绝此操作").assertIsDisplayed()
+            compose.onNodeWithText("取消").assertIsDisplayed()
+            capture("${name}-management-error-in-dialog")
+            fixture.writeStatus = 200
+            compose.onNodeWithText("取消").performClick()
+            compose.onNodeWithText("关闭").performClick()
+            back()
+        }
+    }
+
+    @Test
     fun management401ClearsDialogsAndReenablesLogin() {
         login()
         openFile("readme.txt")
@@ -334,6 +394,28 @@ class CloudPlaybackTest {
 
     private fun awaitText(text: String) {
         compose.waitUntil(15_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    private fun awaitRenderedPlayback(name: String, minimumSeconds: Int) {
+        fun sample(): PlaybackEvidence = compose.runOnIdle { compose.activity.playbackEvidence() }
+        var first = sample()
+        compose.waitUntil(30_000) {
+            first = sample()
+            first.state == Player.STATE_READY && first.isPlaying &&
+                first.positionMs >= minimumSeconds * 1_000L &&
+                first.renderedPositionUs >= minimumSeconds * 1_000_000L
+        }
+        var advanced = first
+        compose.waitUntil(15_000) {
+            advanced = sample()
+            advanced.state == Player.STATE_READY && advanced.isPlaying &&
+                advanced.positionMs >= first.positionMs + 1_000L &&
+                advanced.renderedPositionUs >= first.renderedPositionUs + 1_000_000L
+        }
+        fun PlaybackEvidence.json() = JSONObject().put("state", state).put("isPlaying", isPlaying)
+            .put("positionMs", positionMs).put("renderedPositionUs", renderedPositionUs)
+        File(evidenceDirectory, "$name.json").writeText(JSONObject()
+            .put("first", first.json()).put("advanced", advanced.json()).toString(2))
     }
 
     private fun positionSeconds(): Int {
