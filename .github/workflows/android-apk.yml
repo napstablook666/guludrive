@@ -199,9 +199,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+      - name: Build the same-candidate APK and test APK for live UI
+        run: |
+          cd android
+          gradle --no-daemon -p . assembleDebug assembleDebugAndroidTest
       - name: Enable hosted emulator acceleration
         run: sudo chmod a+rw /dev/kvm
-      - name: Install APK and run live-service UI playback test
+      - name: Build and install APK for live-service UI playback test
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
