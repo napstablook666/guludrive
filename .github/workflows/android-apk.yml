@@ -6,6 +6,22 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      run_live_service_contract:
+        description: 'Run read-only checks against the configured live GulUDrive service'
+        required: false
+        default: false
+        type: boolean
+      live_bmp_path:
+        description: 'Canonical path of the BMP-backed media fixture'
+        required: false
+        default: '/[BMP_PATH]'
+        type: string
+      live_mp4_path:
+        description: 'Canonical path of the MP4-carrier media fixture'
+        required: false
+        default: '/[MP4_PATH]'
+        type: string
 
 permissions:
   contents: read
@@ -81,5 +97,27 @@ jobs:
         with:
           name: guludrive-android-test-reports-${{ github.run_id }}
           path: android-test-results/
+          if-no-files-found: warn
+          retention-days: 7
+
+  live-contract:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_service_contract == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GULUDRIVE_SERVICE_URL: ${{ secrets.GULUDRIVE_SERVICE_URL }}
+      GULUDRIVE_TEST_USERNAME: ${{ secrets.GULUDRIVE_TEST_USERNAME }}
+      GULUDRIVE_TEST_PASSWORD: ${{ secrets.GULUDRIVE_TEST_PASSWORD }}
+      GULUDRIVE_BMP_PATH: ${{ inputs.live_bmp_path }}
+      GULUDRIVE_MP4_PATH: ${{ inputs.live_mp4_path }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check live GulUDrive service and media contracts
+        run: node .github/scripts/guludrive-live-contract.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guludrive-live-service-contract-${{ github.run_id }}
+          path: live-service-results/live-service-contract.json
           if-no-files-found: warn
           retention-days: 7

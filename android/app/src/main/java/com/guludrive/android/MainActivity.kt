@@ -517,7 +517,7 @@ class MainActivity : ComponentActivity() {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(entry.name, Modifier.weight(1f), maxLines = 1)
-                                TextButton(modifier = Modifier.testTag("fullscreenToggle"), onClick = { toggleFullscreen() }) { Text("退出全屏") }
+                                TextButton(onClick = { toggleFullscreen() }) { Text("退出全屏") }
                             }
                             Column(
                                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
