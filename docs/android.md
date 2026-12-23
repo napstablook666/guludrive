@@ -8,7 +8,7 @@
 
 仪器测试会安装同候选 APK，并使用仅在 runner 生成的 90 秒 H.264/AAC MP4 与受控 MockWebServer API。用例包含配置 base path 服务地址、Cookie 登录、目录导航、文本/图片预览、预览页重命名/嵌套目录移动/取消删除/ETag 冲突、真实 Media3 首帧回调、65 秒 seek 的鉴权 Range/If-Range/206、全屏旋转与 Back、进度恢复与 ETag 失效、顺序播放禁用 seek/恢复、后台延迟 HEAD 竞态、媒体与管理 401、错误提示及重试。每个用例在交互中和结束/失败时采集实际模拟器截图及脱敏 HTTP trace；采集脚本在模拟器退出前保存安装信息、logcat 和媒体解码器信息。
 
-seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 READY、正在播放、当前位置与已解码视频帧时间戳均位于目标时间，并在随后至少推进 1 秒，避免仅凭进度文本变化或 seek 前首帧判定成功。截图断言会等待图片 fixture 的洋红色像素实际出现，并在横屏播放器区域采样画面颜色；播放器使用 TextureView，以便全屏视频与 Compose 控件正确叠放。另有已加载文本/图片的下载失败、管理 403，以及重试时 ETag 改变不复用旧位置的回归用例。上述检查需随每个候选在云端执行。
+seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 READY、正在播放、当前位置与已解码视频帧时间戳均位于目标时间，并在随后至少推进 1 秒，避免仅凭进度文本变化或 seek 前首帧判定成功。截图断言会等待图片 fixture 的洋红色像素实际出现，并在横屏播放器区域采样画面颜色；播放器使用通过 XML `surface_type="texture_view"` 配置的 Media3 `PlayerView`，以便全屏视频与 Compose 控件正确叠放。另有已加载文本/图片的下载失败、管理 403，以及重试时 ETag 改变不复用旧位置的回归用例。上述检查需随每个候选在云端执行。
 
 **这些是待运行的检查，不是已通过的验收结果。** 复核一次运行时，确认 run 的提交与 `candidate.json` 一致，并逐项查看报告、截图和 HTTP trace；截图须先通过 fixture 颜色采样断言，再结合实际图片检查画面与控件是否可读：
 
@@ -25,7 +25,7 @@ seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 R
 - 浏览根桶及目录、当前目录过滤/排序/刷新、查看条目属性；通过现有接口新建桶/目录、上传文件、重命名、移动和带真实 ETag 的删除。根桶条目的 ETag 来自 `/api/files` 的实际目录 Entry。
 - 图片与严格 UTF-8 文本预览；图片输入上限为 32 MiB 并按最大边 2048 像素降采样，文本上限为 2 MiB。其他类型可下载到应用缓存并以受控 FileProvider URI 打开；下载上限为 128 MiB，不分享服务凭据。
 - 视频通过 Media3、同一 OkHttp Cookie 会话访问 `/api/file`。探测阶段用 `Range: bytes=0-0` 与 `If-Range: <ETag>`，只有真实 `206` 且 `Content-Range` 匹配才启用 seek 和恢复位置。MP4 carrier 的服务端合同为 `Accept-Ranges: none`，因此按顺序播放；BMP carrier 可支持 Range。实际容器/编码播放仍取决于 Media3 与设备解码器，不转码、不承诺所有格式兼容。
-- 播放位置键使用规范化完整服务地址（含 scheme、端口和 base path）、canonical path 与当前 ETag；恢复前重新 HEAD，失效位置不复用。后台暂停并保存位置，回到前台后提示用户重试继续播放；Activity 销毁时只取消任务并释放播放器，不在 Compose 清理期间改写界面状态；重试会重新读取 ETag，同版本 Range 媒体从保存位置恢复，版本改变从头播放；Activity 销毁时释放播放器，旋转保留播放器实例与当前位置；全屏 Back 先退出全屏。
+- 播放位置键使用规范化完整服务地址（含 scheme、端口和 base path）、canonical path 与当前 ETag；恢复前重新 HEAD，失效位置不复用。后台暂停并保存位置，回到前台后提示用户重试继续播放；Activity 销毁时只取消任务并释放播放器，不在 Compose 清理期间改写界面状态；重试会重新读取 ETag，同版本 Range 媒体从保存位置恢复，版本改变从头播放；旋转保留播放器实例与当前位置；全屏 Back 先退出全屏。
 - HTTP 401 清理该服务 Cookie 并返回登录；403、404/416、5xx/网络错误分别显示权限、条目/范围或可重试反馈。自动重定向关闭，媒体和 API 请求共用 CookieJar。
 
 

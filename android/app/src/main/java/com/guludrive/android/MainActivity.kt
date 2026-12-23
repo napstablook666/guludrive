@@ -504,19 +504,9 @@ class MainActivity : ComponentActivity() {
                     }
                     Box(Modifier.fillMaxWidth().weight(1f).testTag("fullscreenPlayer")) {
                         AndroidView(
-                            factory = { ctx -> android.view.TextureView(ctx).apply { setBackgroundColor(android.graphics.Color.BLACK) } },
-                            update = { view ->
-                                val attachedPlayer = view.tag as? ExoPlayer
-                                if (attachedPlayer !== player) {
-                                    attachedPlayer?.clearVideoTextureView(view)
-                                    player?.setVideoTextureView(view)
-                                    view.tag = player
-                                }
-                            },
-                            onRelease = { view ->
-                                (view.tag as? ExoPlayer)?.clearVideoTextureView(view)
-                                view.tag = null
-                            },
+                            factory = { ctx -> android.view.LayoutInflater.from(ctx).inflate(R.layout.player_view, null, false) as PlayerView },
+                            update = { it.player = player },
+                            onRelease = { it.player = null },
                             modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)
                                 .testTag("videoSurface").semantics { stateDescription = if (firstFrameShown) "首帧已显示" else "等待首帧" }
                         )
