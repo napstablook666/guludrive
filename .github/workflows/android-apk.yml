@@ -37,6 +37,13 @@ jobs:
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 70
+    env:
+      GULUDRIVE_RUN_LIVE_SERVICE_CONTRACT: ${{ inputs.run_live_service_contract }}
+      GULUDRIVE_LIVE_SERVICE_URL: ${{ secrets.GULUDRIVE_SERVICE_URL }}
+      GULUDRIVE_LIVE_USERNAME: ${{ secrets.GULUDRIVE_TEST_USERNAME }}
+      GULUDRIVE_LIVE_PASSWORD: ${{ secrets.GULUDRIVE_TEST_PASSWORD }}
+      GULUDRIVE_LIVE_BMP_PATH: ${{ inputs.live_bmp_path }}
+      GULUDRIVE_LIVE_MP4_PATH: ${{ inputs.live_mp4_path }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

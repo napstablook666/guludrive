@@ -31,12 +31,29 @@ function capture(command, args, filename) {
 }
 
 spawnSync('adb', ['logcat', '-c'], { stdio: 'inherit' });
-const tests = spawnSync('gradle', ['--no-daemon', '-p', 'android', 'connectedDebugAndroidTest', '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true'], { stdio: 'inherit' });
-
+const liveEnabled = process.env.GULUDRIVE_RUN_LIVE_SERVICE_CONTRACT === 'true';
+if (liveEnabled && ['GULUDRIVE_LIVE_SERVICE_URL', 'GULUDRIVE_LIVE_USERNAME', 'GULUDRIVE_LIVE_PASSWORD', 'GULUDRIVE_LIVE_BMP_PATH', 'GULUDRIVE_LIVE_MP4_PATH'].some((name) => !process.env[name])) {
+  throw new Error('Live UI validation requires all configured service, account, and media-path values.');
+}
+const liveArgumentNames = ['liveServiceUrl', 'liveUsername', 'livePassword', 'liveBmpPath', 'liveMp4Path'];
+const liveEnvironmentNames = ['GULUDRIVE_LIVE_SERVICE_URL', 'GULUDRIVE_LIVE_USERNAME', 'GULUDRIVE_LIVE_PASSWORD', 'GULUDRIVE_LIVE_BMP_PATH', 'GULUDRIVE_LIVE_MP4_PATH'];
+const liveArguments = liveEnabled ? liveArgumentNames.flatMap((name, index) => {
+  const value = process.env[liveEnvironmentNames[index]];
+  return value ? [`-Pandroid.testInstrumentationRunnerArguments.${name}=${value}`] : [];
+}) : [];
+const tests = spawnSync('gradle', [
+  '--no-daemon', '-p', 'android', 'connectedDebugAndroidTest',
+  '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true',
+  ...liveArguments,
+  ...liveClassArguments,
+], { stdio: 'inherit' });
 // Collect while emulator-runner still owns a running device, even if tests fail.
 // Individual tests save screenshots before their Activity closes and in @After.
 const screenshots = spawnSync('adb', [
   'pull', '/sdcard/Android/data/com.guludrive.android.debug/files/cloud-evidence', evidence,
+], { stdio: 'inherit' });
+const liveEvidence = spawnSync('adb', [
+  'pull', '/sdcard/Android/data/com.guludrive.android.debug/files/live-evidence', resolve(evidence, 'live-evidence'),
 ], { stdio: 'inherit' });
 capture('adb', ['exec-out', 'screencap', '-p'], 'after-instrumentation.png');
 capture('adb', ['logcat', '-d', '-t', '20000'], 'logcat.txt');
@@ -47,6 +64,7 @@ writeFileSync(resolve(evidence, 'execution.json'), JSON.stringify({
   instrumentationExitCode: tests.status,
   instrumentationError: tests.error?.message,
   interactionEvidenceCopied: screenshots.status === 0,
+  liveUiEvidenceCopied: !liveEnabled || liveEvidence.status === 0,
 }, null, 2));
 
 if (tests.error) console.error(tests.error);

@@ -18,6 +18,8 @@ seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 R
 检查脚本 `.github/scripts/guludrive-live-contract.mjs` 只做只读媒体/会话合同检查：Cookie 登录、`/api/status`、根桶列表、BMP 的鉴权 `HEAD` 与两个 `Range`/`If-Range`/`206` 响应、MP4 carrier 的顺序 `200`/`Accept-Ranges: none` 响应，最后注销。结果保存在 `live-service-results/live-service-contract.json` 并上传为短期 artifact。它不会创建、移动、删除或上传文件，也不替代模拟器 UI 测试。
 
 运行需要一个已初始化、可从 GitHub-hosted Runner 访问的测试服务账号，以及已存在且不含用户私密数据的 BMP/MP4 载体文件；由服务维护者提供路径和恢复条件。未提供 Secrets、路径或网络可达性时该检查保持未执行，不能把 MockWebServer 结果或脚本源码当作真实服务验收。
+
+当同一次手动运行同时提供上述 Secrets 与载体路径时，模拟器脚本还会把这些值传给 `LiveServicePlaybackTest`。该用例通过 Compose 语义操作登录并打开 BMP/MP4 路径，等待 `videoSurface` 的“首帧已显示”，对 BMP 的 `seekSlider` 执行非零 seek 并保存截图，对 MP4 确认顺序播放不暴露 seek 控件；它只在五个 live 参数齐全时运行，未配置时跳过。它验证的是 APK 对给定真实服务的 UI/Media3 路径，仍需结合同一 run 的截图、HTTP trace、解码 metrics 和服务合同 JSON 判定；不会把缺少参数的跳过记录算作通过。
 **这些是待运行的检查，不是已通过的验收结果。** 复核一次运行时，确认 run 的提交与 `candidate.json` 一致，并逐项查看报告、截图和 HTTP trace；截图须先通过 fixture 颜色采样断言，再结合实际图片检查画面与控件是否可读：
 
 - `guludrive-android-debug-<commit>`：真正的 `app-debug.apk`。
