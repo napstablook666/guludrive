@@ -9,13 +9,14 @@ if (process.env.GITHUB_ACTIONS !== 'true') {
 
 const evidence = resolve('android-test-results');
 mkdirSync(evidence, { recursive: true });
+const liveEnabled = process.env.GULUDRIVE_RUN_LIVE_UI === 'true';
 writeFileSync(resolve(evidence, 'candidate.json'), JSON.stringify({
   commit: process.env.GITHUB_SHA,
   ref: process.env.GITHUB_REF,
   runUrl: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
   emulator: 'API 35 google_apis x86_64 / pixel_2',
   media: 'Generated 90s MP4 / H.264 yuv420p 320x180 15fps / AAC 44.1kHz',
-  backend: 'Controlled MockWebServer API and media fixture, not a live Google Photos account',
+  backend: liveEnabled ? 'Production GulUDrive HTTP fixture with temporary in-memory storage' : 'Controlled MockWebServer API and media fixture, not a live Google Photos account',
 }, null, 2));
 
 function capture(command, args, filename) {
@@ -31,7 +32,6 @@ function capture(command, args, filename) {
 }
 
 spawnSync('adb', ['logcat', '-c'], { stdio: 'inherit' });
-const liveEnabled = process.env.GULUDRIVE_RUN_LIVE_SERVICE_CONTRACT === 'true';
 if (liveEnabled && ['GULUDRIVE_LIVE_SERVICE_URL', 'GULUDRIVE_LIVE_USERNAME', 'GULUDRIVE_LIVE_PASSWORD', 'GULUDRIVE_LIVE_BMP_PATH', 'GULUDRIVE_LIVE_MP4_PATH'].some((name) => !process.env[name])) {
   throw new Error('Live UI validation requires all configured service, account, and media-path values.');
 }
@@ -45,7 +45,6 @@ const tests = spawnSync('gradle', [
   '--no-daemon', '-p', 'android', 'connectedDebugAndroidTest',
   '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true',
   ...liveArguments,
-  ...liveClassArguments,
 ], { stdio: 'inherit' });
 // Collect while emulator-runner still owns a running device, even if tests fail.
 // Individual tests save screenshots before their Activity closes and in @After.

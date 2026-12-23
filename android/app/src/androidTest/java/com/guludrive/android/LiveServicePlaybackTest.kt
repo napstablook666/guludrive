@@ -14,7 +14,7 @@ import org.junit.Rule
 import org.junit.Test
 import java.io.File
 
-/** Real-service UI smoke test. The workflow supplies all values through instrumentation arguments. */
+/** Production-handler UI smoke test. The runner supplies all values through instrumentation arguments. */
 class LiveServicePlaybackTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
@@ -30,7 +30,7 @@ class LiveServicePlaybackTest {
 
     @Before
     fun setUp() {
-        val args = instrumentation.arguments
+        val args = InstrumentationRegistry.getArguments()
         val values = listOf("liveServiceUrl", "liveUsername", "livePassword", "liveBmpPath", "liveMp4Path")
             .map { it to args.getString(it).orEmpty() }
         enabled = values.all { it.second.isNotBlank() }

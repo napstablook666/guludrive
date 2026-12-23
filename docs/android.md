@@ -9,6 +9,7 @@
 仪器测试会安装同候选 APK，并使用仅在 runner 生成的 90 秒 H.264/AAC MP4 与受控 MockWebServer API。用例包含配置 base path 服务地址、Cookie 登录、目录导航、文本/图片预览、预览页重命名/嵌套目录移动/取消删除/ETag 冲突、真实 Media3 首帧回调、65 秒 seek 的鉴权 Range/If-Range/206、全屏旋转与 Back、进度恢复与 ETag 失效、顺序播放禁用 seek/恢复、后台延迟 HEAD 竞态、媒体与管理 401、错误提示及重试。每个用例在交互中和结束/失败时采集实际模拟器截图及脱敏 HTTP trace；采集脚本在模拟器退出前保存安装信息、logcat 和媒体解码器信息。
 
 seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 READY、正在播放、当前位置与已解码视频帧时间戳均位于目标时间，并在随后至少推进 1 秒，避免仅凭进度文本变化或 seek 前首帧判定成功。截图断言会等待图片 fixture 的洋红色像素实际出现，并在横屏播放器区域采样画面颜色；播放器使用通过 XML `surface_type="texture_view"` 配置的 Media3 `PlayerView`，以便全屏视频与 Compose 控件正确叠放。另有已加载文本/图片的下载失败、管理 403，以及重试时 ETag 改变不复用旧位置的回归用例。上述检查需随每个候选在云端执行。
+标准 APK job 还会在同一 GitHub-hosted Runner 启动仓库生产 Go HTTP handler，使用临时内存文件系统和 runner 生成的 MP4，随后让模拟器通过 `10.0.2.2` 访问它。`LiveServicePlaybackTest` 在该服务上实际完成登录、BMP 语义 Range 播放/seek、MP4 顺序播放及截图；服务端逐请求记录脱敏的 Range/If-Range/状态 trace。它验证的是生产 HTTP handler + APK/Media3 的云端联调，不接触 Google Photos 或用户数据。
 
 
 ### 可选的真实服务契约检查
@@ -19,7 +20,7 @@ seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 R
 
 运行需要一个已初始化、可从 GitHub-hosted Runner 访问的测试服务账号，以及已存在且不含用户私密数据的 BMP/MP4 载体文件；由服务维护者提供路径和恢复条件。未提供 Secrets、路径或网络可达性时该检查保持未执行，不能把 MockWebServer 结果或脚本源码当作真实服务验收。
 
-当同一次手动运行同时提供上述 Secrets 与载体路径时，模拟器脚本还会把这些值传给 `LiveServicePlaybackTest`。该用例通过 Compose 语义操作登录并打开 BMP/MP4 路径，等待 `videoSurface` 的“首帧已显示”，对 BMP 的 `seekSlider` 执行非零 seek 并保存截图，对 MP4 确认顺序播放不暴露 seek 控件；它只在五个 live 参数齐全时运行，未配置时跳过。它验证的是 APK 对给定真实服务的 UI/Media3 路径，仍需结合同一 run 的截图、HTTP trace、解码 metrics 和服务合同 JSON 判定；不会把缺少参数的跳过记录算作通过。
+可选的外部真实服务 UI 检查仍需维护者提供五项 live 参数；配置后才会把它们传给 `LiveServicePlaybackTest`，并由同一 run 的截图、HTTP trace、解码 metrics 和服务合同 JSON 共同判定。未配置参数时该外部检查保持跳过，不把跳过记录算作通过。
 **这些是待运行的检查，不是已通过的验收结果。** 复核一次运行时，确认 run 的提交与 `candidate.json` 一致，并逐项查看报告、截图和 HTTP trace；截图须先通过 fixture 颜色采样断言，再结合实际图片检查画面与控件是否可读：
 
 - `guludrive-android-debug-<commit>`：真正的 `app-debug.apk`。

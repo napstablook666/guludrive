@@ -53,6 +53,22 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Fetch licensed Web fonts
+        run: bash scripts/fetch-fonts.sh
+      - name: Build embedded Web assets for the runner-local service
+        run: |
+          cd web
+          npm ci
+          npm run build
       - name: Generate controlled H.264 and AAC video on the runner
         run: |
           if ! command -v ffmpeg >/dev/null; then
@@ -70,6 +86,33 @@ jobs:
             android/app/src/androidTest/assets/cloud-fixture.mp4
           ffprobe -v error -show_format -show_streams -of json \
             android/app/src/androidTest/assets/cloud-fixture.mp4 > android-test-results/media-fixture.json
+      - name: Start runner-local GulUDrive service fixture
+        env:
+          GULUDRIVE_LIVE_FIXTURE: 'true'
+          GULUDRIVE_FIXTURE_MEDIA: ${{ github.workspace }}/android/app/src/androidTest/assets/cloud-fixture.mp4
+          GULUDRIVE_FIXTURE_URL_FILE: ${{ github.workspace }}/android-test-results/live-fixture-url
+          GULUDRIVE_FIXTURE_TRACE: ${{ github.workspace }}/android-test-results/live-service-http-trace.jsonl
+        run: |
+          mkdir -p android-test-results
+          go test ./app -run '^TestLiveFixtureServer$' -count=1 > android-test-results/live-fixture.log 2>&1 &
+          echo $! > android-test-results/live-fixture.pid
+          for attempt in $(seq 1 60); do
+            if test -s android-test-results/live-fixture-url; then break; fi
+            if ! kill -0 "$(cat android-test-results/live-fixture.pid)" 2>/dev/null; then
+              cat android-test-results/live-fixture.log
+              exit 1
+            fi
+            sleep 1
+          done
+          test -s android-test-results/live-fixture-url
+          fixture_url=$(cat android-test-results/live-fixture-url)
+          emulator_url=${fixture_url/127.0.0.1/10.0.2.2}
+          printf 'GULUDRIVE_RUN_LIVE_UI=true\n' >> "$GITHUB_ENV"
+          printf 'GULUDRIVE_LIVE_SERVICE_URL=%s\n' "$emulator_url" >> "$GITHUB_ENV"
+          printf 'GULUDRIVE_LIVE_USERNAME=admin\n' >> "$GITHUB_ENV"
+          printf 'GULUDRIVE_LIVE_PASSWORD=test-password\n' >> "$GITHUB_ENV"
+          printf 'GULUDRIVE_LIVE_BMP_PATH=/bucket/range.mp4\n' >> "$GITHUB_ENV"
+          printf 'GULUDRIVE_LIVE_MP4_PATH=/bucket/sequential.mp4\n' >> "$GITHUB_ENV"
       - name: Enable hosted emulator acceleration
         run: sudo chmod a+rw /dev/kvm
       - name: Unit tests, lint and debug APK
@@ -92,6 +135,13 @@ jobs:
           mkdir -p android-test-results
           cp -R android/app/build/reports android-test-results/ 2>/dev/null || true
           cp -R android/app/build/outputs/androidTest-results android-test-results/ 2>/dev/null || true
+      - name: Stop runner-local GulUDrive service fixture
+        if: always()
+        run: |
+          if test -f android-test-results/live-fixture.pid; then
+            kill "$(cat android-test-results/live-fixture.pid)" 2>/dev/null || true
+            wait "$(cat android-test-results/live-fixture.pid)" 2>/dev/null || true
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
