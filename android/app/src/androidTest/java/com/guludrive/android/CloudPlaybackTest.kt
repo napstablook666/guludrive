@@ -437,6 +437,7 @@ class CloudPlaybackTest {
         compose.waitForIdle()
     }
 
+    private fun waitForImagePixels() {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
         val root = compose.activity.window.decorView.findViewById<android.view.View>(android.R.id.content)
         val location = IntArray(2).also(root::getLocationOnScreen)
