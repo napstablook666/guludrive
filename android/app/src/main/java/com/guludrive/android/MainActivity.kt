@@ -93,7 +93,9 @@ class MainActivity : ComponentActivity() {
     private var canSeek by mutableStateOf(false)
     private var pendingPlayback by mutableStateOf<PendingPlayback?>(null)
     private var fullscreen by mutableStateOf(false)
+
     private var playbackEnded = false
+    private var playbackStoppedInBackground = false
     private var pageJob: Job? = null
     private var itemJob: Job? = null
     private var operationJob: Job? = null
@@ -538,7 +540,6 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
     @Composable private fun PlaybackControls(entry: Entry, position: Long) {
         val duration = playbackDuration
         Text("${formatDuration(position)} / ${formatDuration(duration)}", Modifier.padding(horizontal = 12.dp).testTag("playbackTime"))
@@ -612,12 +613,12 @@ class MainActivity : ComponentActivity() {
         player = ExoPlayer.Builder(this).setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(factory)).build().also { exo ->
             exo.setMediaItem(MediaItem.Builder().setUri(c.mediaUrl(entry).toString()).setMimeType(entry.contentType).build())
             exo.addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(isPlaying: Boolean) { if (api === c && player === exo) playbackIsPlaying = isPlaying }
-                override fun onPlaybackStateChanged(playbackState: Int) { if (api === c && player === exo) { this@MainActivity.playbackState = playbackState; playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L; if (playbackState == Player.STATE_ENDED) playbackEnded = true } }
-                override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) { if (api === c && player === exo) playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L }
-                override fun onRenderedFirstFrame() { if (api === c && player === exo) firstFrameShown = true }
+                override fun onIsPlayingChanged(isPlaying: Boolean) { if (foreground && api === c && player === exo) playbackIsPlaying = isPlaying }
+                override fun onPlaybackStateChanged(playbackState: Int) { if (foreground && api === c && player === exo) { this@MainActivity.playbackState = playbackState; playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L; if (playbackState == Player.STATE_ENDED) playbackEnded = true } }
+                override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) { if (foreground && api === c && player === exo) playbackDuration = exo.duration.takeIf { it > 0 } ?: 0L }
+                override fun onRenderedFirstFrame() { if (foreground && api === c && player === exo) firstFrameShown = true }
                 override fun onPlayerError(error: PlaybackException) {
-                    if (api !== c || player !== exo) return
+                    if (!foreground || api !== c || player !== exo) return
 
                     val changedMedia = generateSequence<Throwable>(error) { it.cause }.any { it.message?.contains("媒体版本或 Range 已变化") == true }
                     val status = generateSequence<Throwable>(error) { it.cause }
@@ -669,20 +670,30 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         foreground = true
+        if (playerEntry != null && playbackStoppedInBackground) {
+            playbackStoppedInBackground = false
+            pendingPlayback = null
+            message = "后台已暂停播放，请点击重试继续播放"
+        }
     }
 
     override fun onStop() {
         foreground = false
         itemGeneration++
         itemJob?.cancel()
-        pendingPlayback = null
-        if (playerEntry != null) message = "后台已暂停播放，请点击重试继续播放"
+        playbackStoppedInBackground = playerEntry != null
         player?.pause()
         val e = playerEntry; val c = api; val active = player
         if (e != null && c != null && active != null) prefs.edit().putLong(positionKey(c, e, e.etag), if (playbackEnded) 0L else active.currentPosition).apply()
         super.onStop()
     }
-    override fun onDestroy() { closePlayer(); pageJob?.cancel(); itemJob?.cancel(); operationJob?.cancel(); super.onDestroy() }
+
+    override fun onDestroy() {
+        foreground = false
+        pageJob?.cancel(); itemJob?.cancel(); operationJob?.cancel(); movePickerJob?.cancel()
+        player?.release()
+        super.onDestroy()
+    }
 }
 
 @Composable private fun GulUDriveTheme(content: @Composable () -> Unit) {
