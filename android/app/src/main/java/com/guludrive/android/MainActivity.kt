@@ -109,7 +109,18 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         foreground = true
         address = prefs.getString("address", "") ?: ""
-        setContent { GulUDriveTheme { Surface(Modifier.fillMaxSize().safeDrawingPadding()) { AppUi() } } }
+        setContent {
+            GulUDriveTheme {
+                val dark = androidx.compose.foundation.isSystemInDarkTheme()
+                SideEffect {
+                    androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = !dark
+                        isAppearanceLightNavigationBars = !dark
+                    }
+                }
+                Surface(Modifier.fillMaxSize().safeDrawingPadding()) { AppUi() }
+            }
+        }
     }
 
     private fun client(raw: String): ApiClient = ApiClient(raw) { unauthorized ->
@@ -493,6 +504,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun retryPlayback(entry: Entry) {
+        firstFrameShown = false
         val c = api ?: return
         val generation = ++itemGeneration
         itemJob?.cancel()
@@ -601,6 +613,7 @@ class MainActivity : ComponentActivity() {
         if (e != null && c != null && active != null) prefs.edit().putLong(positionKey(c, e, e.etag), if (playbackEnded) 0L else active.currentPosition).apply()
         if (fullscreen) toggleFullscreen(); itemJob?.cancel(); pendingPlayback = null
         active?.release(); player = null; playerEntry = null; canSeek = false
+        firstFrameShown = false; playbackIsPlaying = false
     }
 
     override fun onStart() {

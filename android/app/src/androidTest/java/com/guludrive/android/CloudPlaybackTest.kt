@@ -384,13 +384,11 @@ class CloudPlaybackTest {
 
     private fun awaitFirstFrame() {
         compose.waitUntil(30_000) {
-            compose.onAllNodes(hasTestTag("videoSurface") and SemanticsMatcher.expectValue(
+            val frameVisible = compose.onAllNodes(hasTestTag("videoSurface") and SemanticsMatcher.expectValue(
                 SemanticsProperties.StateDescription, "首帧已显示"
             )).fetchSemanticsNodes().isNotEmpty()
-        }
-        compose.onNodeWithText("重试").assertDoesNotExist()
-        compose.waitUntil(10_000) {
-            compose.onAllNodes(hasTestTag("playbackToggle") and hasText("暂停")).fetchSemanticsNodes().isNotEmpty()
+            val playing = compose.onAllNodes(hasTestTag("playbackToggle") and hasText("暂停")).fetchSemanticsNodes().isNotEmpty()
+            frameVisible && playing && compose.onAllNodesWithText("重试").fetchSemanticsNodes().isEmpty()
         }
     }
 
@@ -435,6 +433,15 @@ class CloudPlaybackTest {
     }
 
     private fun capture(name: String) {
+        compose.waitForIdle()
+        instrumentation.waitForIdleSync()
+        // Semantics can settle before SurfaceFlinger presents the new screen.
+        val frames = java.util.concurrent.CountDownLatch(1)
+        compose.runOnUiThread {
+            val decor = compose.activity.window.decorView
+            decor.postOnAnimation { decor.postOnAnimation { frames.countDown() } }
+        }
+        check(frames.await(5, TimeUnit.SECONDS)) { "screen did not present before screenshot" }
         val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: error("emulator screenshot unavailable")
         File(evidenceDirectory, "$name.png").outputStream().use { output ->
             check(screenshot.compress(Bitmap.CompressFormat.PNG, 100, output))
