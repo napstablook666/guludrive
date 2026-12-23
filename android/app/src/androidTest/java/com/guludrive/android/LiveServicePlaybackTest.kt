@@ -60,8 +60,8 @@ class LiveServicePlaybackTest {
         compose.onNodeWithTag("seekSlider").performSemanticsAction(SemanticsActions.SetProgress) { setProgress ->
             setProgress(65_000f)
         }
-        compose.waitUntil(45_000) { playbackSeconds() >= 60 }
-        awaitFirstFrame()
+        compose.waitUntil(45_000) { playbackSeconds() >= 64 }
+        awaitRenderedPlayback(minimumSeconds = 64)
         capture("bmp-after-seek")
         backFromPlayer()
 
@@ -108,6 +108,30 @@ class LiveServicePlaybackTest {
             ).fetchSemanticsNodes().isNotEmpty() &&
                 compose.onAllNodesWithTag("playbackTime").fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    private fun awaitRenderedPlayback(minimumSeconds: Int) {
+        fun sample(): PlaybackEvidence = compose.runOnIdle { compose.activity.playbackEvidence() }
+        var first = sample()
+        compose.waitUntil(30_000) {
+            first = sample()
+            first.state == androidx.media3.common.Player.STATE_READY && first.isPlaying &&
+                first.positionMs >= minimumSeconds * 1_000L &&
+                first.renderedPositionUs >= minimumSeconds * 1_000_000L
+        }
+        var advanced = first
+        compose.waitUntil(15_000) {
+            advanced = sample()
+            advanced.state == androidx.media3.common.Player.STATE_READY && advanced.isPlaying &&
+                advanced.positionMs >= first.positionMs + 1_000L &&
+                advanced.renderedPositionUs >= first.renderedPositionUs + 1_000_000L
+        }
+        File(evidenceDirectory, "bmp-seek-rendered-ready.json").writeText(
+            org.json.JSONObject().put("firstPositionMs", first.positionMs)
+                .put("firstRenderedPositionUs", first.renderedPositionUs)
+                .put("advancedPositionMs", advanced.positionMs)
+                .put("advancedRenderedPositionUs", advanced.renderedPositionUs).toString(2)
+        )
     }
 
     private fun playbackSeconds(): Int {
