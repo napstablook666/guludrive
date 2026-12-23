@@ -15,8 +15,14 @@ writeFileSync(resolve(evidence, 'candidate.json'), JSON.stringify({
   ref: process.env.GITHUB_REF,
   runUrl: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
   emulator: 'API 35 google_apis x86_64 / pixel_2',
-  media: 'Generated 90s MP4 / H.264 yuv420p 320x180 15fps / AAC 44.1kHz',
-  backend: liveEnabled ? 'Production GulUDrive HTTP fixture with temporary in-memory storage' : 'Controlled MockWebServer API and media fixture, not a live Google Photos account',
+  media: process.env.GULUDRIVE_LIVE_UI_ONLY === 'true'
+    ? 'Configured external BMP and MP4 paths; codec evidence collected at runtime'
+    : 'Generated 90s H.264/AAC MP4 fixture',
+  backend: process.env.GULUDRIVE_LIVE_UI_ONLY === 'true'
+    ? 'Configured external GulUDrive service (credentials omitted)'
+    : liveEnabled
+      ? 'Production GulUDrive HTTP handler with temporary in-memory storage fixture'
+      : 'Controlled MockWebServer API and media fixture',
 }, null, 2));
 
 function capture(command, args, filename) {
@@ -37,10 +43,15 @@ if (liveEnabled && ['GULUDRIVE_LIVE_SERVICE_URL', 'GULUDRIVE_LIVE_USERNAME', 'GU
 }
 const liveArgumentNames = ['liveServiceUrl', 'liveUsername', 'livePassword', 'liveBmpPath', 'liveMp4Path'];
 const liveEnvironmentNames = ['GULUDRIVE_LIVE_SERVICE_URL', 'GULUDRIVE_LIVE_USERNAME', 'GULUDRIVE_LIVE_PASSWORD', 'GULUDRIVE_LIVE_BMP_PATH', 'GULUDRIVE_LIVE_MP4_PATH'];
-const liveArguments = liveEnabled ? liveArgumentNames.flatMap((name, index) => {
-  const value = process.env[liveEnvironmentNames[index]];
-  return value ? [`-Pandroid.testInstrumentationRunnerArguments.${name}=${value}`] : [];
-}) : [];
+const liveArguments = liveEnabled ? [
+  ...liveArgumentNames.flatMap((name, index) => {
+    const value = process.env[liveEnvironmentNames[index]];
+    return value ? [`-Pandroid.testInstrumentationRunnerArguments.${name}=${value}`] : [];
+  }),
+  ...(process.env.GULUDRIVE_LIVE_UI_ONLY === 'true'
+    ? ['-Pandroid.testInstrumentationRunnerArguments.class=com.guludrive.android.LiveServicePlaybackTest']
+    : []),
+] : [];
 const tests = spawnSync('gradle', [
   '--no-daemon', '-p', 'android', 'connectedDebugAndroidTest',
   '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true',

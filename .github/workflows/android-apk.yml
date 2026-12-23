@@ -12,6 +12,11 @@ on:
         required: false
         default: false
         type: boolean
+      run_live_service_ui:
+        description: 'Run APK UI playback tests against the configured live GulUDrive service'
+        required: false
+        default: false
+        type: boolean
       live_bmp_path:
         description: 'Canonical path of the BMP-backed media fixture'
         required: false
@@ -37,13 +42,6 @@ jobs:
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 70
-    env:
-      GULUDRIVE_RUN_LIVE_SERVICE_CONTRACT: ${{ inputs.run_live_service_contract }}
-      GULUDRIVE_LIVE_SERVICE_URL: ${{ secrets.GULUDRIVE_SERVICE_URL }}
-      GULUDRIVE_LIVE_USERNAME: ${{ secrets.GULUDRIVE_TEST_USERNAME }}
-      GULUDRIVE_LIVE_PASSWORD: ${{ secrets.GULUDRIVE_TEST_PASSWORD }}
-      GULUDRIVE_LIVE_BMP_PATH: ${{ inputs.live_bmp_path }}
-      GULUDRIVE_LIVE_MP4_PATH: ${{ inputs.live_mp4_path }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -176,5 +174,60 @@ jobs:
         with:
           name: guludrive-live-service-contract-${{ github.run_id }}
           path: live-service-results/live-service-contract.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  live-ui:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_service_ui == true && inputs.run_live_service_contract == true }}
+    needs: [apk, live-contract]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GULUDRIVE_RUN_LIVE_UI: 'true'
+      GULUDRIVE_LIVE_UI_ONLY: 'true'
+      GULUDRIVE_LIVE_SERVICE_URL: ${{ secrets.GULUDRIVE_SERVICE_URL }}
+      GULUDRIVE_LIVE_USERNAME: ${{ secrets.GULUDRIVE_TEST_USERNAME }}
+      GULUDRIVE_LIVE_PASSWORD: ${{ secrets.GULUDRIVE_TEST_PASSWORD }}
+      GULUDRIVE_LIVE_BMP_PATH: ${{ inputs.live_bmp_path }}
+      GULUDRIVE_LIVE_MP4_PATH: ${{ inputs.live_mp4_path }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Enable hosted emulator acceleration
+        run: sudo chmod a+rw /dev/kvm
+      - name: Install APK and run live-service UI playback test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data
+          disable-animations: true
+          script: node .github/scripts/android-emulator-checks.mjs
+      - name: Capture live-service reports
+        if: always()
+        run: |
+          mkdir -p android-test-results
+          cp -R android/app/build/reports android-test-results/ 2>/dev/null || true
+          cp -R android/app/build/outputs/androidTest-results android-test-results/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guludrive-android-live-ui-${{ github.sha }}
+          path: android-test-results/
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guludrive-android-live-debug-${{ github.sha }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: warn
           retention-days: 7

@@ -60,8 +60,7 @@ class LiveServicePlaybackTest {
         compose.onNodeWithTag("seekSlider").performSemanticsAction(SemanticsActions.SetProgress) { setProgress ->
             setProgress(65_000f)
         }
-        compose.waitUntil(45_000) { playbackSeconds() >= 64 }
-        awaitRenderedPlayback(minimumSeconds = 64)
+        awaitRenderedPlayback(minimumSeconds = 64, evidenceName = "bmp-seek-rendered-ready.json")
         capture("bmp-after-seek")
         backFromPlayer()
 
@@ -69,7 +68,8 @@ class LiveServicePlaybackTest {
         awaitFirstFrame()
         compose.onNodeWithTag("seekSlider").assertDoesNotExist()
         compose.onNodeWithText("顺序播放 · seek 与恢复已禁用").assertIsDisplayed()
-        capture("mp4-sequential-first-frame")
+        awaitRenderedPlayback(minimumSeconds = 1, evidenceName = "mp4-sequential-rendered-ready.json")
+        capture("mp4-sequential-playback")
     }
 
     private fun login() {
@@ -110,7 +110,7 @@ class LiveServicePlaybackTest {
         }
     }
 
-    private fun awaitRenderedPlayback(minimumSeconds: Int) {
+    private fun awaitRenderedPlayback(minimumSeconds: Int, evidenceName: String) {
         fun sample(): PlaybackEvidence = compose.runOnIdle { compose.activity.playbackEvidence() }
         var first = sample()
         compose.waitUntil(30_000) {
@@ -126,7 +126,7 @@ class LiveServicePlaybackTest {
                 advanced.positionMs >= first.positionMs + 1_000L &&
                 advanced.renderedPositionUs >= first.renderedPositionUs + 1_000_000L
         }
-        File(evidenceDirectory, "bmp-seek-rendered-ready.json").writeText(
+        File(evidenceDirectory, evidenceName).writeText(
             org.json.JSONObject().put("firstPositionMs", first.positionMs)
                 .put("firstRenderedPositionUs", first.renderedPositionUs)
                 .put("advancedPositionMs", advanced.positionMs)

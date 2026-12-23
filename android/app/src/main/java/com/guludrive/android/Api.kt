@@ -62,7 +62,17 @@ class ApiClient(address: String, private val onUnauthorized: (ApiClient) -> Unit
     val http: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookies)
         .addInterceptor { chain ->
-            val response = chain.proceed(chain.request())
+            val request = chain.request()
+            val response = chain.proceed(request)
+            if (BuildConfig.DEBUG) {
+                android.util.Log.i(
+                    "GuluHttpTrace",
+                    "method=${request.method} path=${request.url.encodedPath} " +
+                        "range=${request.header("Range") ?: "-"} ifRange=${request.header("If-Range") ?: "-"} " +
+                        "status=${response.code} contentRange=${response.header("Content-Range") ?: "-"} " +
+                        "etag=${response.header("ETag") ?: "-"}"
+                )
+            }
             if (response.code == 401) {
                 cookies.clear()
                 onUnauthorized(this@ApiClient)

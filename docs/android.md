@@ -4,7 +4,7 @@
 
 ## 云端构建与测试
 
-`.github/workflows/android-apk.yml` 配置 GitHub-hosted Ubuntu runner：JVM 单元测试、Android lint、debug APK/仪器测试 APK 构建，以及一个 API 35 x86_64 模拟器。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。
+`.github/workflows/android-apk.yml` 配置 GitHub-hosted Ubuntu runner：JVM 单元测试、Android lint、debug APK/仪器测试 APK 构建，以及一个 API 35 x86_64 模拟器。手动入口：仓库 GitHub 页面 → Actions → **Android APK validation** → **Run workflow**。真实服务验收需在同一次 dispatch 同时启用 `run_live_service_contract` 与 `run_live_service_ui`。APK 使用 runner 自动生成的 debug 签名，适合验收安装，不是商店发布签名包。
 
 仪器测试会安装同候选 APK，并使用仅在 runner 生成的 90 秒 H.264/AAC MP4 与受控 MockWebServer API。用例包含配置 base path 服务地址、Cookie 登录、目录导航、文本/图片预览、预览页重命名/嵌套目录移动/取消删除/ETag 冲突、真实 Media3 首帧回调、65 秒 seek 的鉴权 Range/If-Range/206、全屏旋转与 Back、进度恢复与 ETag 失效、顺序播放禁用 seek/恢复、后台延迟 HEAD 竞态、媒体与管理 401、错误提示及重试。每个用例在交互中和结束/失败时采集实际模拟器截图及脱敏 HTTP trace；采集脚本在模拟器退出前保存安装信息、logcat 和媒体解码器信息。
 
@@ -20,8 +20,8 @@ seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 R
 
 运行需要一个已初始化、可从 GitHub-hosted Runner 访问的测试服务账号，以及已存在且不含用户私密数据的 BMP/MP4 载体文件；由服务维护者提供路径和恢复条件。未提供 Secrets、路径或网络可达性时该检查保持未执行，不能把 MockWebServer 结果或脚本源码当作真实服务验收。
 
-可选的外部真实服务 UI 检查仍需维护者提供五项 live 参数；配置后才会把它们传给 `LiveServicePlaybackTest`，并由同一 run 的截图、HTTP trace、解码 metrics 和服务合同 JSON 共同判定。未配置参数时该外部检查保持跳过，不把跳过记录算作通过。
-**这些是待运行的检查，不是已通过的验收结果。** 复核一次运行时，确认 run 的提交与 `candidate.json` 一致，并逐项查看报告、截图和 HTTP trace；截图须先通过 fixture 颜色采样断言，再结合实际图片检查画面与控件是否可读：
+真实服务验收使用独立的 `live-ui` job，不复用 APK job 的本地 fixture：在同一次手动 dispatch 中同时启用 `run_live_service_contract` 与 `run_live_service_ui`，填写 BMP/MP4 路径，并由 Secrets 注入五项服务/账号值。该 job 等待合同检查和标准 APK job 成功，再在 API 35 模拟器上仅运行 `LiveServicePlaybackTest`；它不启动本地服务、不改写服务参数。结果 artifact `guludrive-android-live-ui-<commit>` 包含 candidate SHA、JUnit/Gradle 报告、BMP/MP4 截图、播放位置与渲染帧推进 JSON、脱敏 OkHttp HTTP trace（无 Cookie、凭据或 URL 查询）、logcat、安装信息和媒体解码 metrics；服务合同 artifact 单独记录实际 HEAD/Range/If-Range/状态结果。合同 job 的 JSON 与 live-ui 证据必须来自同一 run、同一提交并逐项审阅；任一 job skipped 都不算通过。
+**这些是待运行的检查，不是已通过的验收结果。** 复核一次运行时，确认 run 的提交与 `candidate.json` 一致，并逐项查看报告、截图和 HTTP trace；fixture 截图须结合颜色采样断言与实际图片检查；live-ui 截图须确认 BMP seek 后画面和 MP4 顺序播放帧确实推进、控件布局可读：
 
 - `guludrive-android-debug-<commit>`：真正的 `app-debug.apk`。
 - `guludrive-android-test-reports-<run_id>`：lint/测试报告、`cloud-evidence/` 交互截图和 HTTP trace、`execution.json`、安装信息及 `media-fixture.json`。
