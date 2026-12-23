@@ -85,7 +85,11 @@ class CloudPlaybackTest {
         val headCount = fixture.observations.count { it.method == "HEAD" }
         compose.onNodeWithTag("fullscreenToggle").performClick()
         compose.waitUntil(10_000) { compose.activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
+        compose.onNodeWithTag("fullscreenPlayer").assertIsDisplayed()
+        compose.onNodeWithText("GulUDrive").assertDoesNotExist()
+        compose.onNodeWithText("退出全屏").assertIsDisplayed()
         assertTrue(positionSeconds() >= 64)
+        waitForVideoPixels()
         capture("landscape-fullscreen")
         back()
         compose.onNodeWithTag("videoSurface").assertExists()
@@ -239,6 +243,7 @@ class CloudPlaybackTest {
         openFile("cover.png")
         compose.waitUntil(15_000) { compose.onAllNodesWithContentDescription("cover.png").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("cover.png").assertIsDisplayed()
+        waitForImagePixels()
         capture("image-preview")
         compose.onNodeWithContentDescription("cover.png").performClick()
         compose.onNodeWithText("管理").assertDoesNotExist()
@@ -432,6 +437,64 @@ class CloudPlaybackTest {
         compose.waitForIdle()
     }
 
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+        val root = compose.activity.window.decorView.findViewById<android.view.View>(android.R.id.content)
+        val location = IntArray(2).also(root::getLocationOnScreen)
+        while (System.nanoTime() < deadline) {
+            val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: error("emulator screenshot unavailable")
+            val marker = try {
+                val node = compose.onAllNodesWithContentDescription("cover.png").fetchSemanticsNodes().firstOrNull()
+                if (node == null) false else {
+                    val x = (location[0] + node.boundsInRoot.center.x).toInt().coerceIn(0, screenshot.width - 1)
+                    val y = (location[1] + node.boundsInRoot.center.y).toInt().coerceIn(0, screenshot.height - 1)
+                    val pixel = screenshot.getPixel(x, y)
+                    android.graphics.Color.red(pixel) > 180 && android.graphics.Color.green(pixel) < 100 && android.graphics.Color.blue(pixel) > 180
+                }
+            } finally { screenshot.recycle() }
+            if (marker) {
+                File(evidenceDirectory, "image-rendered.json").writeText(JSONObject().put("magentaFixtureMarkerVisible", true).toString(2))
+                return
+            }
+            Thread.sleep(100)
+        }
+        error("image preview did not render its magenta fixture marker")
+    }
+
+    private fun waitForVideoPixels() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+
+        while (System.nanoTime() < deadline) {
+            val node = compose.onAllNodesWithTag("videoSurface").fetchSemanticsNodes().firstOrNull()
+            if (node != null) {
+                val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: error("emulator screenshot unavailable")
+                val colors = try {
+                    val bounds = node.boundsInRoot
+                    val root = compose.activity.window.decorView.findViewById<android.view.View>(android.R.id.content)
+                    val location = IntArray(2).also(root::getLocationOnScreen)
+                    val left = (location[0] + bounds.left).toInt().coerceIn(0, screenshot.width - 1)
+                    val top = (location[1] + bounds.top).toInt().coerceIn(0, screenshot.height - 1)
+                    val right = (location[0] + bounds.right).toInt().coerceIn(left + 1, screenshot.width)
+                    val bottom = (location[1] + bounds.bottom).toInt().coerceIn(top + 1, screenshot.height)
+                    val colors = mutableSetOf<Int>()
+                    for (row in 1..7) for (column in 1..7) {
+                        val x = left + (right - left) * column / 8
+                        val y = top + (bottom - top) * row / 8
+                        val pixel = screenshot.getPixel(x.coerceIn(0, screenshot.width - 1), y.coerceIn(0, screenshot.height - 1))
+                        colors += ((android.graphics.Color.red(pixel) shr 5) shl 6) or
+                            ((android.graphics.Color.green(pixel) shr 5) shl 3) or (android.graphics.Color.blue(pixel) shr 5)
+                    }
+                    colors
+                } finally { screenshot.recycle() }
+                if (colors.size >= 8) {
+                    File(evidenceDirectory, "video-rendered.json").writeText(JSONObject()
+                        .put("distinctSampledColorBins", colors.size).put("surfaceTag", "videoSurface").toString(2))
+                    return
+                }
+            }
+            Thread.sleep(100)
+        }
+        error("video surface pixels did not show the decoded fixture")
+    }
     private fun capture(name: String) {
         compose.waitForIdle()
         instrumentation.waitForIdleSync()

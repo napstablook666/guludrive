@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -189,11 +190,13 @@ class MainActivity : ComponentActivity() {
             when { fullscreen -> toggleFullscreen(); playerEntry != null -> closePlayer(); preview != null -> clearPreview(); else -> load(ApiClient.parent(currentPath)) }
         }
 
-        Column(Modifier.fillMaxSize().padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("GulUDrive", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-                if (loggedIn) TextButton(onClick = { action = "settings"; input = address }) { Text("服务") }
-                if (loggedIn) TextButton(onClick = { action = "logout" }) { Text("注销") }
+        Column(Modifier.fillMaxSize().padding(if (fullscreen) 0.dp else 16.dp)) {
+            if (!fullscreen) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("GulUDrive", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+                    if (loggedIn) TextButton(onClick = { action = "settings"; input = address }) { Text("服务") }
+                    if (loggedIn) TextButton(onClick = { action = "logout" }) { Text("注销") }
+                }
             }
             if (!loggedIn) {
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
@@ -479,28 +482,65 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun PlayerScreen(entry: Entry) {
         var position by remember(entry.path) { mutableLongStateOf(player?.currentPosition ?: 0L) }
-        val duration = playbackDuration
         LaunchedEffect(player) {
             while (true) { position = player?.currentPosition ?: 0L; kotlinx.coroutines.delay(500) }
         }
-        Column(Modifier.fillMaxSize()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { if (fullscreen) toggleFullscreen() else closePlayer() }) { Text(if (fullscreen) "退出全屏" else "‹ 返回") }
-                Text(entry.name, Modifier.weight(1f), maxLines = 1)
-                TextButton(modifier = Modifier.testTag("fullscreenToggle"), onClick = { toggleFullscreen() }) { Text(if (fullscreen) "退出全屏" else "全屏 / 旋转") }
+        val playerColors = if (fullscreen) darkColorScheme(primary = androidx.compose.ui.graphics.Color(0xFF9BD9B7)) else MaterialTheme.colorScheme
+        MaterialTheme(colorScheme = playerColors) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = if (fullscreen) androidx.compose.ui.graphics.Color.Black else MaterialTheme.colorScheme.background,
+                contentColor = if (fullscreen) androidx.compose.ui.graphics.Color.White else MaterialTheme.colorScheme.onBackground
+            ) {
+                Column(Modifier.fillMaxSize()) {
+                    if (!fullscreen) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { closePlayer() }) { Text("‹ 返回") }
+                            Text(entry.name, Modifier.weight(1f), maxLines = 1)
+                            TextButton(modifier = Modifier.testTag("fullscreenToggle"), onClick = { toggleFullscreen() }) { Text("全屏 / 旋转") }
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().weight(1f).testTag("fullscreenPlayer")) {
+                        AndroidView(
+                            factory = { ctx -> PlayerView(ctx).apply { useController = false; setSurfaceType(PlayerView.SURFACE_TYPE_TEXTURE_VIEW); player = this@MainActivity.player } },
+                            update = { it.player = player },
+                            onRelease = { it.player = null },
+                            modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)
+                                .testTag("videoSurface").semantics { stateDescription = if (firstFrameShown) "首帧已显示" else "等待首帧" }
+                        )
+                        if (fullscreen) {
+                            Row(
+                                Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                                    .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.65f)).padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(entry.name, Modifier.weight(1f), maxLines = 1)
+                                TextButton(modifier = Modifier.testTag("fullscreenToggle"), onClick = { toggleFullscreen() }) { Text("退出全屏") }
+                            }
+                            Column(
+                                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                                    .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.65f)).padding(horizontal = 16.dp)
+                            ) { PlaybackControls(entry, position) }
+                        }
+                    }
+                    if (!fullscreen) PlaybackControls(entry, position)
+                }
             }
-            AndroidView(factory = { ctx -> PlayerView(ctx).apply { player = this@MainActivity.player; useController = false } }, update = { it.player = player }, modifier = Modifier.fillMaxWidth().weight(1f).testTag("videoSurface").semantics { stateDescription = if (firstFrameShown) "首帧已显示" else "等待首帧" })
-            Text("${formatDuration(position)} / ${formatDuration(duration)}", Modifier.padding(horizontal = 12.dp).testTag("playbackTime"))
-            if (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_IDLE) {
-                Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Text(if (playbackState == Player.STATE_IDLE) "正在连接媒体…" else "缓冲中…", Modifier.padding(start = 8.dp)) }
-            }
-            if (canSeek && duration > 0) Slider(modifier = Modifier.testTag("seekSlider"), value = position.coerceIn(0, duration).toFloat(), onValueChange = { player?.seekTo(it.toLong()) }, valueRange = 0f..duration.toFloat())
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(modifier = Modifier.testTag("playbackToggle"), onClick = { player?.let { if (it.isPlaying) it.pause() else it.play() } }) { Text(if (playbackIsPlaying) "暂停" else "播放") }
-                Text(if (canSeek) "已验证 Range/206 · 可拖动进度" else "顺序播放 · seek 与恢复已禁用", Modifier.padding(12.dp))
-            }
-            message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { retryPlayback(entry) }) { Text("重试") } }
         }
+    }
+
+    @Composable private fun PlaybackControls(entry: Entry, position: Long) {
+        val duration = playbackDuration
+        Text("${formatDuration(position)} / ${formatDuration(duration)}", Modifier.padding(horizontal = 12.dp).testTag("playbackTime"))
+        if (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_IDLE) {
+            Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Text(if (playbackState == Player.STATE_IDLE) "正在连接媒体…" else "缓冲中…", Modifier.padding(start = 8.dp)) }
+        }
+        if (canSeek && duration > 0) Slider(modifier = Modifier.testTag("seekSlider"), value = position.coerceIn(0, duration).toFloat(), onValueChange = { player?.seekTo(it.toLong()) }, valueRange = 0f..duration.toFloat())
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(modifier = Modifier.testTag("playbackToggle"), onClick = { player?.let { if (it.isPlaying) it.pause() else it.play() } }) { Text(if (playbackIsPlaying) "暂停" else "播放") }
+            Text(if (canSeek) "已验证 Range/206 · 可拖动进度" else "顺序播放 · seek 与恢复已禁用", Modifier.padding(12.dp))
+        }
+        message?.let { Text(it, color = MaterialTheme.colorScheme.error); TextButton(onClick = { retryPlayback(entry) }) { Text("重试") } }
     }
 
     private fun retryPlayback(entry: Entry) {

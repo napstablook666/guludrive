@@ -49,7 +49,18 @@ class CloudApiFixture : AutoCloseable {
         add(Entry("12", "/bucket/destination/nested", "nested", true, 0, DATE, 1, ""))
         add(Entry("20", "/bucket/readme.txt", "readme.txt", false, 13, DATE, 1, "text/plain"), "hello fixture".toByteArray())
         add(Entry("21", "/bucket/unknown.bin", "unknown.bin", false, 4, DATE, 1, "application/x-guludrive-fixture"), byteArrayOf(1, 2, 3, 4))
-        val image = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff236b45.toInt()) }
+        val image = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888).apply {
+            for (y in 0 until height) for (x in 0 until width) {
+                val color = when {
+                    x in 40..55 && y in 40..55 -> 0xffff00ff.toInt()
+                    x < width / 2 && y < height / 2 -> 0xff236b45.toInt()
+                    x >= width / 2 && y < height / 2 -> 0xffffc107.toInt()
+                    x < width / 2 -> 0xff1565c0.toInt()
+                    else -> 0xffe64a19.toInt()
+                }
+                setPixel(x, y, color)
+            }
+        }
         val png = ByteArrayOutputStream().also { image.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
         image.recycle()
         add(Entry("22", "/bucket/cover.png", "cover.png", false, png.size.toLong(), DATE, 1, "image/png"), png)
