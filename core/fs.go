@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // FileSystem manages logical payloads and metadata using canonical, already
@@ -40,6 +41,44 @@ type WriteSession interface {
 	io.Writer
 	Commit(ctx context.Context) (Entry, error)
 	Abort() error
+}
+
+// UploadTask is the durable, observable state of an accepted upload. Offset is
+// the persisted byte count for resumable sessions and the complete input size
+// once the task has left receiving.
+type UploadTask struct {
+	ID      string    `json:"id"`
+	Path    string    `json:"path"`
+	State   string    `json:"state"`
+	Size    int64     `json:"size"`
+	Offset  int64     `json:"offset"`
+	Updated time.Time `json:"updated"`
+}
+
+// QueuedWriteSession seals the local spool and schedules backend publication
+// without waiting for remote mutation.
+type QueuedWriteSession interface {
+	WriteSession
+	CommitAsync(ctx context.Context) (Entry, string, error)
+}
+
+// QueuedWriteFileSystem starts a request-bound receive session whose durable
+// commit can outlive the request after the complete body has been received.
+type QueuedWriteFileSystem interface {
+	BeginQueuedWrite(ctx context.Context, path string, options WriteOptions) (QueuedWriteSession, error)
+}
+
+const MaxUploadChunkSize int64 = 8 << 20
+
+// UploadSessionStore supports opt-in offset-based resumable uploads. Each
+// append is persisted before its new offset is returned; completing the session
+// queues the normal durable publication job.
+type UploadSessionStore interface {
+	BeginUpload(ctx context.Context, path string, options WriteOptions) (UploadTask, error)
+	AppendUpload(ctx context.Context, id string, offset, length int64, body io.Reader) (UploadTask, error)
+	CompleteUpload(ctx context.Context, id string) (UploadTask, error)
+	GetUpload(ctx context.Context, id string) (UploadTask, error)
+	CancelUpload(ctx context.Context, id string) error
 }
 
 // Backend manages account-bound albums and immutable carriers created by this

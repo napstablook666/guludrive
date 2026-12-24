@@ -18,8 +18,8 @@ const (
 )
 
 // uploadSettings borrows the service database. One SELECT observes a coherent
-// snapshot; Set commits all preferences together. The store snapshots Policy
-// only when a future upload is sealed, never while receiving its input.
+// snapshot; Set commits all preferences together. The worker snapshots Policy
+// when it starts planning a sealed job, never while receiving its input.
 type uploadSettings struct{ db *sql.DB }
 
 func (u *uploadSettings) Get(ctx context.Context) (core.UploadSettings, error) {

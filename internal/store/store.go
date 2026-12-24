@@ -53,11 +53,14 @@ type Store struct {
 	cfg         Config
 	cleanupDone chan struct{}
 	ctx         context.Context
+	workWake   chan struct{}
 	cancel      context.CancelFunc
 }
 
 var _ core.FileSystem = (*Store)(nil)
+var _ core.UploadSessionStore = (*Store)(nil)
 
+var _ core.QueuedWriteFileSystem = (*Store)(nil)
 // Open recovers durable commit intents before admitting callers, then starts
 // one cleanup worker. The owner must already hold the DataDir instance lock
 // and keep the borrowed database open until after Store.Close returns.
@@ -79,7 +82,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	s := &Store{db: cfg.DB, cfg: cfg, ctx: lifetime, cancel: cancel, closeDone: make(chan struct{}), cleanupDone: make(chan struct{}), leases: map[int64]int{}, sessions: map[*writeSession]struct{}{}, handles: map[*readHandle]struct{}{}}
+	s := &Store{db: cfg.DB, cfg: cfg, ctx: lifetime, cancel: cancel, closeDone: make(chan struct{}), cleanupDone: make(chan struct{}), workWake: make(chan struct{}, 1), leases: map[int64]int{}, sessions: map[*writeSession]struct{}{}, handles: map[*readHandle]struct{}{}}
 	s.cache = newReadCache(filepath.Join(cfg.DataDir, "cache"))
 	if err = s.recover(ctx); err != nil {
 		cancel()
@@ -175,12 +178,21 @@ func (s *Store) Close() error {
 		handles = append(handles, r)
 	}
 	s.stateMu.Unlock()
+	var err error
 	for _, w := range sessions {
 		w.mu.Lock()
-		w.abortLocked()
+		if w.resumable {
+			w.done = true
+			w.cancel()
+			if w.f != nil {
+				err = errors.Join(err, w.f.Close())
+			}
+			w.detach()
+		} else {
+			_ = w.abortLocked()
+		}
 		w.mu.Unlock()
 	}
-	var err error
 	for _, r := range handles {
 		err = errors.Join(err, r.Close())
 	}

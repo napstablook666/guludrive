@@ -71,9 +71,17 @@ func (s *Server) existing(ctx context.Context, p string, opts webdav.CreateOptio
 	return entry, err
 }
 
-// putFile is the only API/DAV upload path. Publication happens only after full,
-// bounded, uncancelled input. Identity and version are rechecked by Commit.
+// putFile keeps the existing synchronous API contract. DAV may instead request
+// a queued commit after the complete bounded request body has been spooled.
 func (s *Server) putFile(ctx context.Context, p string, body io.ReadCloser, options core.WriteOptions, conditions webdav.CreateOptions) (core.Entry, bool, error) {
+	return s.putFileMode(ctx, p, body, options, conditions, false, nil)
+}
+
+func (s *Server) putDAVFile(ctx context.Context, p string, body io.ReadCloser, options core.WriteOptions, conditions webdav.CreateOptions, meta *davRequest) (core.Entry, bool, error) {
+	return s.putFileMode(ctx, p, body, options, conditions, true, meta)
+}
+
+func (s *Server) putFileMode(ctx context.Context, p string, body io.ReadCloser, options core.WriteOptions, conditions webdav.CreateOptions, asynchronous bool, meta *davRequest) (core.Entry, bool, error) {
 	defer body.Close()
 	if p == "/" || path.Dir(p) == "/" || options.ExpectedLength < -1 {
 		return core.Entry{}, false, core.ErrInvalid
@@ -100,7 +108,19 @@ func (s *Server) putFile(ctx context.Context, p string, body io.ReadCloser, opti
 	if exists {
 		options.ExpectedID, options.ExpectedVersion = &entry.ID, &entry.Version
 	}
-	session, err := s.fs.BeginWrite(ctx, p, options)
+	var session core.WriteSession
+	durableQueue := false
+	if asynchronous {
+		if queuedFS, ok := s.fs.(core.QueuedWriteFileSystem); ok {
+			queued, beginErr := queuedFS.BeginQueuedWrite(ctx, p, options)
+			err = beginErr
+			session = queued
+			durableQueue = beginErr == nil
+		}
+	}
+	if session == nil && err == nil {
+		session, err = s.fs.BeginWrite(ctx, p, options)
+	}
 	if err != nil {
 		return core.Entry{}, false, err
 	}
@@ -118,11 +138,42 @@ func (s *Server) putFile(ctx context.Context, p string, body io.ReadCloser, opti
 	if err == nil && options.ExpectedLength >= 0 && n != options.ExpectedLength {
 		err = io.ErrUnexpectedEOF
 	}
-	if err == nil {
+	if err != nil && durableQueue && options.ExpectedLength >= 0 && n == options.ExpectedLength && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		err = nil
+	}
+	if err == nil && !durableQueue {
 		err = ctx.Err()
 	}
 	if err != nil {
 		return core.Entry{}, false, err
+	}
+	if asynchronous {
+		commitCtx := ctx
+		if durableQueue {
+			commitCtx = context.Background()
+		}
+		if queued, ok := session.(core.QueuedWriteSession); ok {
+			entry, jobID, commitErr := queued.CommitAsync(commitCtx)
+			if commitErr != nil {
+				return core.Entry{}, false, commitErr
+			}
+			if entry.Path == "" {
+				entry.Path = p
+			}
+			if entry.Name == "" {
+				entry.Name = path.Base(p)
+			}
+			if entry.ContentType == "" {
+				entry.ContentType = options.ContentType
+			}
+			if meta != nil && jobID != "" {
+				meta.jobID = jobID
+				if meta.headers != nil {
+					meta.headers.Set("Upload-Job", "/api/uploads/"+jobID)
+				}
+			}
+			return entry, !exists, nil
+		}
 	}
 	entry, err = session.Commit(ctx)
 	return entry, !exists, err

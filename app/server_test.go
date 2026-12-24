@@ -39,6 +39,180 @@ import (
 	"guludrive/internal/webui"
 )
 
+func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
+	filesystem := &queuedSmokeFS{
+		smokeFS: &smokeFS{files: map[string]smokeFile{
+			"/":       {entry: core.Entry{ID: 1, Path: "/", IsDir: true}},
+			"/bucket": {entry: core.Entry{ID: 2, Path: "/bucket", Name: "bucket", IsDir: true}},
+		}, nextID: 3},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	server, err := newTestServer(t, Config{DataDir: t.TempDir(), MaxFileSize: 64}, filesystem, smokeAccounts{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+	response := httptest.NewRecorder()
+	completed := make(chan struct{})
+	request := httptest.NewRequest(http.MethodPut, "/dav/bucket/file", strings.NewReader("data"))
+	request.SetBasicAuth("admin", "test-password")
+	go func() {
+		server.davHandler().ServeHTTP(response, request)
+		close(completed)
+	}()
+	defer close(filesystem.release)
+	select {
+	case <-filesystem.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DAV PUT did not reach the queued commit")
+	}
+	select {
+	case <-completed:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("DAV PUT response did not return after queueing")
+	}
+	if response.Code != http.StatusCreated || response.Header().Get("Upload-Job") != "/api/uploads/upload-test" || response.Header().Get("ETag") != "" {
+		t.Fatalf("DAV PUT response: status=%d headers=%v", response.Code, response.Header())
+	}
+}
+
+func TestDAVPutQueuesCompleteBodyAfterRequestCancellation(t *testing.T) {
+	base := &queuedSmokeFS{
+		smokeFS: &smokeFS{files: map[string]smokeFile{
+			"/":       {entry: core.Entry{ID: 1, Path: "/", IsDir: true}},
+			"/bucket": {entry: core.Entry{ID: 2, Path: "/bucket", Name: "bucket", IsDir: true}},
+		}, nextID: 3},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	server, err := newTestServer(t, Config{DataDir: t.TempDir(), MaxFileSize: 64}, &durableQueuedSmokeFS{queuedSmokeFS: base}, smokeAccounts{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := &cancelAfterReadBody{Reader: bytes.NewReader([]byte("complete body")), cancel: cancel}
+	request := httptest.NewRequest(http.MethodPut, "/dav/bucket/file", body).WithContext(ctx)
+	request.ContentLength = int64(body.Len())
+	request.SetBasicAuth("admin", "test-password")
+	response := httptest.NewRecorder()
+	server.davHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusCreated || response.Header().Get("Upload-Job") != "/api/uploads/upload-test" {
+		t.Fatalf("completed body was not durably queued: status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+	}
+}
+
+func TestUploadSessionAPIReportsPersistedOffsetAndCompletion(t *testing.T) {
+	filesystem := &uploadSmokeFS{smokeFS: &smokeFS{files: map[string]smokeFile{
+		"/":       {entry: core.Entry{ID: 1, Path: "/", IsDir: true}},
+		"/bucket": {entry: core.Entry{ID: 2, Path: "/bucket", Name: "bucket", IsDir: true}},
+	}, nextID: 3}}
+	server := &Server{fs: filesystem, maxFile: 64}
+
+	create := httptest.NewRecorder()
+	createRequest := httptest.NewRequest(http.MethodPost, "/api/uploads", strings.NewReader(`{"path":"/bucket/large.bin","size":4,"content_type":"application/octet-stream"}`))
+	createRequest.Header.Set("Content-Type", "application/json")
+	server.api(create, createRequest)
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create upload returned %d: %s", create.Code, create.Body.String())
+	}
+	var task core.UploadTask
+	if err := json.NewDecoder(create.Body).Decode(&task); err != nil {
+		t.Fatal(err)
+	}
+	if create.Header().Get("Location") != "/api/uploads/"+task.ID || task.Offset != 0 {
+		t.Fatalf("create upload response: header=%q task=%+v", create.Header().Get("Location"), task)
+	}
+
+	patch := httptest.NewRecorder()
+	patchRequest := httptest.NewRequest(http.MethodPatch, "/api/uploads/"+task.ID, bytes.NewReader([]byte("data")))
+	patchRequest.Header.Set("Upload-Offset", "0")
+	server.api(patch, patchRequest)
+	if patch.Code != http.StatusNoContent || patch.Header().Get("Upload-Offset") != "4" {
+		t.Fatalf("append response: status=%d offset=%q", patch.Code, patch.Header().Get("Upload-Offset"))
+	}
+	stale := httptest.NewRecorder()
+	staleRequest := httptest.NewRequest(http.MethodPatch, "/api/uploads/"+task.ID, bytes.NewReader([]byte("x")))
+	staleRequest.Header.Set("Upload-Offset", "0")
+	server.api(stale, staleRequest)
+	if stale.Code != http.StatusPreconditionFailed || stale.Header().Get("Upload-Offset") != "4" {
+		t.Fatalf("stale offset response: status=%d offset=%q", stale.Code, stale.Header().Get("Upload-Offset"))
+	}
+
+	complete := httptest.NewRecorder()
+	server.api(complete, httptest.NewRequest(http.MethodPost, "/api/uploads/"+task.ID+"/complete", nil))
+	if complete.Code != http.StatusAccepted {
+		t.Fatalf("complete response returned %d: %s", complete.Code, complete.Body.String())
+	}
+}
+
+type uploadSmokeFS struct {
+	*smokeFS
+	mu   sync.Mutex
+	task core.UploadTask
+	data []byte
+}
+
+func (f *uploadSmokeFS) BeginUpload(_ context.Context, p string, options core.WriteOptions) (core.UploadTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.task = core.UploadTask{ID: "upload-test", Path: p, State: "receiving", Size: options.ExpectedLength, Updated: time.Now()}
+	f.data = nil
+	return f.task, nil
+}
+
+func (f *uploadSmokeFS) AppendUpload(_ context.Context, id string, offset, length int64, body io.Reader) (core.UploadTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.task.ID {
+		return core.UploadTask{}, core.ErrNotFound
+	}
+	if offset != f.task.Offset {
+		return f.task, core.ErrPrecondition
+	}
+	if length <= 0 || length > f.task.Size-f.task.Offset {
+		return f.task, core.ErrInvalid
+	}
+	chunk := make([]byte, length)
+	n, err := io.ReadFull(body, chunk)
+	f.data = append(f.data, chunk[:n]...)
+	f.task.Offset += int64(n)
+	f.task.Updated = time.Now()
+	return f.task, err
+}
+
+func (f *uploadSmokeFS) CompleteUpload(_ context.Context, id string) (core.UploadTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.task.ID || f.task.Offset != f.task.Size {
+		return core.UploadTask{}, core.ErrPrecondition
+	}
+	f.task.State = "sealed"
+	f.task.Updated = time.Now()
+	return f.task, nil
+}
+
+func (f *uploadSmokeFS) GetUpload(_ context.Context, id string) (core.UploadTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.task.ID {
+		return core.UploadTask{}, core.ErrNotFound
+	}
+	return f.task, nil
+}
+
+func (f *uploadSmokeFS) CancelUpload(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id != f.task.ID {
+		return core.ErrNotFound
+	}
+	f.task.State = "aborted"
+	return nil
+}
+
 func TestSessionAndBasicDAV(t *testing.T) {
 	filesystem := &smokeFS{files: map[string]smokeFile{
 		"/":       {entry: core.Entry{ID: 1, Path: "/", IsDir: true}},
@@ -1986,6 +2160,68 @@ func (w *smokeWrite) Commit(ctx context.Context) (core.Entry, error) {
 	w.fs.files[w.path] = smokeFile{entry: entry, data: bytes.Clone(w.Bytes())}
 	return entry, nil
 }
+
+type queuedSmokeFS struct {
+	*smokeFS
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (f *queuedSmokeFS) BeginWrite(ctx context.Context, p string, opts core.WriteOptions) (core.WriteSession, error) {
+	w, err := f.smokeFS.BeginWrite(ctx, p, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &queuedSmokeWrite{WriteSession: w, owner: f}, nil
+}
+
+type queuedSmokeWrite struct {
+	core.WriteSession
+	owner *queuedSmokeFS
+}
+
+func (w *queuedSmokeWrite) Commit(ctx context.Context) (core.Entry, error) {
+	w.owner.once.Do(func() { close(w.owner.entered) })
+	select {
+	case <-w.owner.release:
+		return w.WriteSession.Commit(ctx)
+	case <-ctx.Done():
+		return core.Entry{}, ctx.Err()
+	}
+}
+
+func (w *queuedSmokeWrite) CommitAsync(context.Context) (core.Entry, string, error) {
+	w.owner.once.Do(func() { close(w.owner.entered) })
+	base := w.WriteSession.(*smokeWrite)
+	return core.Entry{Path: base.path, Name: path.Base(base.path), Size: int64(base.Len()), ModTime: time.Now(), ContentType: base.opts.ContentType}, "upload-test", nil
+}
+
+type durableQueuedSmokeFS struct{ *queuedSmokeFS }
+
+func (f *durableQueuedSmokeFS) BeginQueuedWrite(ctx context.Context, p string, opts core.WriteOptions) (core.QueuedWriteSession, error) {
+	w, err := f.queuedSmokeFS.BeginWrite(ctx, p, opts)
+	if err != nil {
+		return nil, err
+	}
+	return w.(core.QueuedWriteSession), nil
+}
+
+type cancelAfterReadBody struct {
+	*bytes.Reader
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *cancelAfterReadBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if n > 0 && b.Len() == 0 {
+		b.once.Do(b.cancel)
+	}
+	return n, err
+}
+
+func (*cancelAfterReadBody) Close() error { return nil }
 
 type smokeAccounts struct{}
 

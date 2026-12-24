@@ -93,7 +93,7 @@ func Open(ctx context.Context, dataDir string) (*sql.DB, error) {
 		if populated {
 			return nil, errors.New("database: unsupported non-empty schema version 0")
 		}
-	case 3:
+	case 3, 4:
 	default:
 		return nil, fmt.Errorf("database: unsupported schema version %d", version)
 	}
@@ -123,7 +123,7 @@ func restrictFiles(name string) error {
 	return nil
 }
 
-// Initialize atomically initializes empty version 0 or reaffirms current version 3.
+// Initialize atomically initializes an empty database or upgrades schema version 3.
 // Existing records, IDs and timestamps are retained. It never reads files or
 // starts work.
 func Initialize(ctx context.Context, db *sql.DB) error {
@@ -139,7 +139,7 @@ func Initialize(ctx context.Context, db *sql.DB) error {
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != 0 && version != 3 {
+	if version != 0 && version != 3 && version != 4 {
 		return fmt.Errorf("database: unsupported schema version %d", version)
 	}
 	if version == 0 {
@@ -173,8 +173,12 @@ func Initialize(ctx context.Context, db *sql.DB) error {
  INSERT OR IGNORE INTO entries(id,parent,name,dir,mtime) VALUES(1,NULL,'',1,0);
  CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY,email TEXT NOT NULL,android_id TEXT NOT NULL,master_token TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS dav_props (path TEXT NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, PRIMARY KEY(path, namespace, name));
- PRAGMA user_version=3;`); err != nil {
+		CREATE TABLE IF NOT EXISTS dav_props (path TEXT NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, PRIMARY KEY(path, namespace, name));
+		CREATE TABLE IF NOT EXISTS upload_sessions (
+			job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+			expected_length INTEGER NOT NULL CHECK(expected_length >= 0), bucket_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+			expires INTEGER NOT NULL);
+		PRAGMA user_version=4;`); err != nil {
 		return err
 	}
 	return tx.Commit()

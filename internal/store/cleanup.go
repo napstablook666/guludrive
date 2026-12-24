@@ -14,6 +14,8 @@ func (s *Store) cleanup() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
+		s.processPending(s.ctx)
+		s.expireUploadSessions(s.ctx)
 		_ = s.collect(s.ctx)
 		if s.cache != nil && s.cache.used.Load() > s.cache.budget {
 			s.cache.evict()
@@ -22,6 +24,7 @@ func (s *Store) cleanup() {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+		case <-s.workWake:
 		}
 	}
 }
@@ -119,9 +122,19 @@ func (s *Store) recover(ctx context.Context) error {
 			return err
 		}
 		if j.state == "receiving" {
+			var resumable bool
+			if err = s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM upload_sessions WHERE job=?)", id).Scan(&resumable); err != nil {
+				return err
+			}
+			if resumable {
+				continue
+			}
 			if err = s.setJob(ctx, id, "aborted", "interrupted receiving"); err != nil {
 				return err
 			}
+		} else if j.state == "sealed" {
+			// Sealed jobs are safe worker work; keep recovery from doing slow packing inline.
+			continue
 		} else {
 			if _, err = s.finish(ctx, id); err != nil {
 				s.failJob(id, err)

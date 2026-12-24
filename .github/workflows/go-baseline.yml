@@ -21,7 +21,7 @@ jobs:
       GOTOOLCHAIN: go1.27.3
       GOWORK: off
       CGO_ENABLED: '0'
-      GULUDRIVE_BASELINE_RAW: baseline-results/random-read.csv
+      GULUDRIVE_BASELINE_RAW: ${{ github.workspace }}/baseline-results/random-read.csv
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -49,7 +49,9 @@ jobs:
           free -h | tee -a baseline-results/environment.txt
           git rev-parse HEAD | tee baseline-results/commit.txt
       - name: Go protocol and edge-case contract
-        run: go test ./app ./internal/store -count=1 -run 'Test(SessionAndBasicDAV|GoDAVBaselineEdgeCases|.*Cancel.*|.*Range.*|.*Upload.*|.*Move.*)'
+        run: |
+          go test ./internal/database -count=1
+          go test ./app ./internal/store -count=1 -run 'Test(SessionAndBasicDAV|GoDAVBaselineEdgeCases|.*Cancel.*|.*Range.*|.*Upload.*|.*Move.*|.*DAVPut.*|.*CommitAsync.*|.*Worker.*|.*UnpublishedWrite.*|.*TerminalWriteJobs.*|.*CompleteAndDelete.*|.*PrematureComplete.*)'
       - name: Go WebDAV baseline
         shell: bash
         env:

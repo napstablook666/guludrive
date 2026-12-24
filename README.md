@@ -38,6 +38,10 @@
 
 BMP 与 MP4 载体均支持 HTTP Range、断点续传和在线预览拖动。服务端内置磁盘分块缓存（`DataDir/cache`），重复读取与拖动进度条可直接命中本地缓存；Google 原始视频源忽略 Range 时，被跳过的前缀也会自动写入缓存，避免反复下载。WebDAV 支持 `LOCK`/`UNLOCK`、`If` 条件头、`PROPPATCH` 扩展属性与未知长度（`chunked`）PUT。
 
+WebDAV `PUT` 会在完整请求体安全写入本地后返回，并在后台完成载体处理与 Google Photos 提交。响应中的 `Upload-Job` 可用于查询任务；任务发布前，文件还不会出现在目录或读取接口中。
+
+AutoSync 和 Air Explorer 继续使用原来的 `/dav` 地址与标准 `PUT`。请求体接收完前断线时，标准 `PUT` 需从头重试；若完整请求已入队但响应丢失，任务仍会继续，同路径重发会在任务完成前冲突；`failed`/`conflict` 终态后可重试，`uncertain` 仍锁定路径并须先核查远端。普通客户端只有拿到 `Upload-Job` 才能查询对应任务；支持分块客户端可改用带持久化偏移的 `/api/uploads` 会话。接口、迁移和状态语义见 [docs/webdav-upload.md](docs/webdav-upload.md)。
+
 ## 下载
 
 - **本地**：经 GuluDrive 转发下载流

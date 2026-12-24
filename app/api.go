@@ -20,7 +20,11 @@ import (
 const maxJSON = 64 << 10
 
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
-	if !(r.URL.Path == "/api/files" && r.Method == "PUT") && r.ContentLength > maxJSON {
+	bodyLimit := int64(maxJSON)
+	if strings.HasPrefix(r.URL.Path, "/api/uploads/") && r.Method == http.MethodPatch {
+		bodyLimit = core.MaxUploadChunkSize
+	}
+	if !(r.URL.Path == "/api/files" && r.Method == "PUT") && r.ContentLength > bodyLimit {
 		httpError(w, r, http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -47,6 +51,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			core.Status
 			GDirect core.GDirectStatus `json:"gdirect"`
 		}{status, s.gdirect.Status()})
+	case r.URL.Path == "/api/uploads" && r.Method == http.MethodPost:
+		s.createUploadAPI(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/uploads/"):
+		s.uploadAPI(w, r)
 	case r.URL.Path == "/api/upload-settings" && (r.Method == "GET" || r.Method == "PUT"):
 		s.uploadSettingsAPI(w, r)
 	case r.URL.Path == "/api/download-settings" && (r.Method == "GET" || r.Method == "PUT"):
