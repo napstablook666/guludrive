@@ -27,6 +27,16 @@ seek 和恢复用例还会保存 `*-rendered-ready.json`：同时断言 Media3 R
 - `guludrive-android-test-reports-<run_id>`：lint/测试报告、`cloud-evidence/` 交互截图和 HTTP trace、`execution.json`、安装信息及 `media-fixture.json`。
 - 两类 artifact 均保留 7 天。任务完成前须记录 run URL 与 APK artifact 链接，并实际查看关键截图；仅有工作流源码不代表安装、解码或交互成功。
 
+## Release APK（`v*` 标签）
+
+`release` 工作流在 GitHub-hosted Ubuntu runner 上执行 `gradle --no-daemon -p android assembleRelease`，并把 release 变体复制为 `guludrive-android-<标签>.apk`。它与 arm64 ZIP 一起写入同一份 `SHA256SUMS`，同时：
+
+- 上传为 `guludrive-android-release-<commit>` artifact，保留 7 天；
+- 挂到对应的 GitHub Release，下载入口是仓库 **Releases** 页面中的版本标签；
+- APK 是未配置仓库签名密钥的 release 构建（文件本身未签名），适合审阅和交接；需要安装或商店分发时，须在发布方签名流程中重新签名。它与上面的 debug 验收 APK 是两类产物，不要混用。
+
+从 Release 下载 APK 和同一 Release 的 `SHA256SUMS` 后，在同一目录执行 `sha256sum -c SHA256SUMS`，确认 APK 文件名与校验和条目一致。
+
 受控夹具验证 APK 与播放器，不替代真实 GulUDrive/Google Photos 后端、真实 BMP 分段/MP4 carrier、物理手机解码器、系统文件选择器上传或外部查看器交接的端到端验收。用例未执行或某项未覆盖时，应随交付记录保留该限制。
 
 客户端测试禁止在本机运行；所有 Gradle 构建、lint、单元测试和 Android 模拟器测试均由上述云端工作流执行。
