@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Globe, HardDrive, RefreshCw, Server, Settings, Users } from '@lucide/vue'
+import { Copy, Globe, HardDrive, RefreshCw, Server, Settings, Users } from '@lucide/vue'
 import { ref } from 'vue'
 import { copyText } from '../lib/clipboard'
 import { t } from '../lib/i18n'
@@ -96,13 +96,17 @@ async function copyWebdav(): Promise<void> {
       <FolderTree :path="'/'" :depth="0" @navigate="emit('navigate')" />
     </nav>
 
-    <div class="sidebar-webdav">
-      <div class="sidebar-webdav-row">
-        <Globe :size="15" aria-hidden="true" />
-        <span class="truncate">{{ origin }}/dav</span>
-      </div>
-      <button type="button" class="button text small-btn" @click="copyWebdav">
-        {{ t('copyField', { label: t('webdavAddress') }) }}
+    <div class="sidebar-webdav" :title="origin + '/dav'">
+      <Globe :size="14" aria-hidden="true" />
+      <span class="sidebar-webdav-label">WebDAV</span>
+      <button
+        type="button"
+        class="icon-button tiny"
+        :aria-label="t('copyField', { label: t('webdavAddress') })"
+        :title="t('copyField', { label: t('webdavAddress') }) + ' · ' + origin + '/dav'"
+        @click="copyWebdav"
+      >
+        <Copy :size="13" aria-hidden="true" />
       </button>
     </div>
   </div>

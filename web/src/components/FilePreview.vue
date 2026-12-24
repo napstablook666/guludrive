@@ -484,8 +484,10 @@ onBeforeUnmount(() => {
       </div>
 
       <footer class="preview-hint muted">
-        <template v-if="kind === 'image'">{{ t('zoomIn') }} · {{ t('resetZoom') }} (0)</template>
-        <span>{{ t('previousFile') }} ← → {{ t('nextFile') }} · Esc</span>
+        <span v-if="kind === 'image'">{{ t('previewImageHint') }}</span>
+        <span v-else-if="kind === 'video' || kind === 'audio'">{{ t('previewMediaHint') }}</span>
+        <span v-else>{{ t('previewOtherHint') }}</span>
+        <span>{{ t('previewSwitchHint') }}</span>
       </footer>
     </div>
   </Teleport>

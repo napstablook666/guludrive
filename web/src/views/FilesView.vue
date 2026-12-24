@@ -151,8 +151,8 @@ const fileCount = computed(() => entries.value.length - folderCount.value)
 const folderBytes = computed(() => entries.value.reduce((sum, entry) => sum + (entry.isDir ? 0 : entry.size), 0))
 const folderSummary = computed(() => {
   const parts: string[] = []
-  if (folderCount.value) parts.push(t('items', { count: folderCount.value }))
-  if (fileCount.value) parts.push(t('items', { count: fileCount.value }))
+  if (folderCount.value) parts.push(t('summaryFolders', { count: folderCount.value }))
+  if (fileCount.value) parts.push(t('summaryFiles', { count: fileCount.value }))
   if (fileCount.value && folderBytes.value) parts.push(formatSize(folderBytes.value))
   return parts.join(' · ')
 })
@@ -946,7 +946,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="fm-statusbar">
-            <span>{{ filtered.length !== entries.length ? t('items', { count: filtered.length }) : folderSummary }}</span>
+            <span>{{ filtered.length !== entries.length ? t('items', { count: filtered.length }) + ' · ' + folderSummary : folderSummary }}</span>
             <span class="statusbar-hint">{{ t('footerHint') }}</span>
           </div>
         </div>

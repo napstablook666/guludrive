@@ -701,3 +701,50 @@ progress.indeterminate { opacity: .6; }
 }
 .preview-audio-card .muted { color: rgb(210 228 216 / 65%); font-size: 12.5px; }
 .break-path { overflow-wrap: anywhere; }
+
+/* Visual QA refinements: danger text buttons, search/select specificity, compact mobile actions */
+.button.text.danger, .workspace-selection .button.text.danger {
+  background-color: transparent;
+  background-image: none;
+  border-color: transparent;
+  color: var(--error);
+}
+.button.text.danger:hover:not(:disabled), .button.text.danger:active:not(:disabled),
+.workspace-selection .button.text.danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 11%, transparent);
+  background-image: none;
+  color: var(--error);
+}
+.search-box input[type='search']:not([type='checkbox']) {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--on-surface);
+  font-size: 13px;
+}
+.search-box input[type='search']:not([type='checkbox']):focus-visible { outline: 0; }
+.search-box.browser-search { padding: 0 10px; height: 36px; min-height: 36px; }
+.compact-select.sort-select, .compact-select.filter-select {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 28px 0 10px;
+  border: 1px solid transparent;
+  background-color: var(--surface-low);
+  font-size: 12.5px;
+}
+.compact-select.sort-select:hover, .compact-select.filter-select:hover { border-color: var(--outline); }
+.compact-btn, .compact-btn span { white-space: nowrap; }
+.sidebar-webdav { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
+.sidebar-webdav-label { flex: 1; font-size: 12px; font-weight: 500; color: var(--muted); letter-spacing: .2px; }
+.folder-tree-label { gap: 2px; line-height: 1.3; }
+.folder-tree-row:has(small) { min-height: 43px; padding-top: 2px; padding-bottom: 2px; }
+.preview-hint { color: rgb(210 228 216 / 62%); }
+
+@media (max-width: 720px) {
+  .primary-actions { flex-wrap: nowrap; gap: 6px; }
+  .primary-actions .compact-btn { flex: 1 1 0; font-size: 12px; padding: 0 8px; gap: 4px; white-space: nowrap; }
+}

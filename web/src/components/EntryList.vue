@@ -129,7 +129,7 @@ function emitMenu(entry: Entry, event: MouseEvent): void {
         <ChevronDown v-else-if="sortKey === 'modified'" :size="14" aria-hidden="true" />
       </button>
       <span class="col-type fm-type-head">{{ t('colType') }}</span>
-      <span class="fm-cell-actions fm-head-label">{{ t('moreActions') }}</span>
+      <span class="fm-cell-actions fm-head-label"><span class="sr-only">{{ t('moreActions') }}</span></span>
     </div>
 
     <ul class="entry-list fm-entry-list" :aria-label="t('files')">
