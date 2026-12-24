@@ -48,7 +48,11 @@ func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	server := &Server{fs: filesystem, maxFile: 64}
+	server, err := newTestServer(t, Config{DataDir: t.TempDir(), MaxFileSize: 64}, filesystem, smokeAccounts{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
 	response := httptest.NewRecorder()
 	completed := make(chan struct{})
 	request := httptest.NewRequest(http.MethodPut, "/dav/bucket/file", strings.NewReader("data"))
@@ -81,7 +85,11 @@ func TestDAVPutQueuesCompleteBodyAfterRequestCancellation(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	server := &Server{fs: &durableQueuedSmokeFS{queuedSmokeFS: base}, maxFile: 64}
+	server, err := newTestServer(t, Config{DataDir: t.TempDir(), MaxFileSize: 64}, &durableQueuedSmokeFS{queuedSmokeFS: base}, smokeAccounts{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	body := &cancelAfterReadBody{Reader: bytes.NewReader([]byte("complete body")), cancel: cancel}

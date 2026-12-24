@@ -1118,7 +1118,7 @@ func TestAtomicFailureCancellationAndNoReplay(t *testing.T) {
 	b.uploadErr = nil
 	b.mu.Unlock()
 	c, cancel := context.WithCancel(ctx)
-	cancelled := writer(t, s, old.Path, "zzzz")
+	cancelled := writer(t, s, "/bucket/cancelled", "zzzz")
 	b.mu.Lock()
 	b.afterUpload = func(core.RemoteObject) { cancel() }
 	b.mu.Unlock()

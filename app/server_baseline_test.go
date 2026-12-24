@@ -187,7 +187,7 @@ func TestGoDAVBaselineEdgeCases(t *testing.T) {
 	if res.StatusCode != http.StatusOK { t.Fatalf("unicode path status %d", res.StatusCode) }
 	res = request(http.MethodPut, "/dav/fixture/%E4%B8%AD%E6%96%87.txt", strings.NewReader("replacement"))
 	res.Body.Close()
-	if res.StatusCode != http.StatusCreated { t.Fatalf("overwrite status %d", res.StatusCode) }
+	if res.StatusCode != http.StatusNoContent { t.Fatalf("overwrite status %d", res.StatusCode) }
 	res = request(http.MethodGet, "/dav/fixture/%E4%B8%AD%E6%96%87.txt", nil)
 	data, err := io.ReadAll(res.Body)
 	res.Body.Close()

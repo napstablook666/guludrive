@@ -55,9 +55,6 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (core.UploadTask,
 	if task.State != "receiving" {
 		return task, nil
 	}
-	if task.Offset != task.Size {
-		return task, core.ErrPrecondition
-	}
 
 	checkCtx, done, err := s.start(ctx)
 	if err != nil {
@@ -71,6 +68,9 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (core.UploadTask,
 	}
 	if err != nil {
 		return core.UploadTask{}, err
+	}
+	if task.Offset != task.Size {
+		return task, core.ErrPrecondition
 	}
 	w, err := s.openUpload(ctx, id)
 	if err != nil {
