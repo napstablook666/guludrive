@@ -27,7 +27,8 @@ import {
   X,
 } from '@lucide/vue'
 import { api } from '../api/client'
-import type { Entry, FileOperation, Listing } from '../api/models'
+import type { Entry, Listing } from '../api/models'
+import type { FileOperation } from '../lib/operations'
 import BaseDialog from '../components/BaseDialog.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EntryList from '../components/EntryList.vue'
