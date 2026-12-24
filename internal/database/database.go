@@ -173,6 +173,7 @@ func Initialize(ctx context.Context, db *sql.DB) error {
  INSERT OR IGNORE INTO entries(id,parent,name,dir,mtime) VALUES(1,NULL,'',1,0);
  CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY,email TEXT NOT NULL,android_id TEXT NOT NULL,master_token TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS dav_props (path TEXT NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, PRIMARY KEY(path, namespace, name));
  PRAGMA user_version=3;`); err != nil {
 		return err
 	}

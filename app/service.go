@@ -47,25 +47,27 @@ type downloadRouter interface {
 
 // Server owns services and active requests, but not the listener/http.Server.
 type Server struct {
-	handler   http.Handler
-	fs        core.FileSystem
-	accounts  core.Accounts
-	security  *security
-	downloads *downloads
-	uploads   *uploadSettings
-	gdirect   downloadRouter
-	maxFile   int64
-	gate      chan struct{}
-	lock      *flock.Flock
-	db        *sql.DB
-	closers   []io.Closer
-	lifetime  context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	closing   bool
-	requests  sync.WaitGroup
-	done      chan struct{}
-	closeErr  error
+	handler    http.Handler
+	fs         core.FileSystem
+	accounts   core.Accounts
+	security   *security
+	downloads  *downloads
+	uploads    *uploadSettings
+	gdirect    downloadRouter
+	maxFile    int64
+	gate       chan struct{}
+	lock       *flock.Flock
+	db         *sql.DB
+	closers    []io.Closer
+	lifetime   context.Context
+	cancel     context.CancelFunc
+	mu         sync.Mutex
+	closing    bool
+	requests   sync.WaitGroup
+	done       chan struct{}
+	closeErr   error
+	davLocks   *davLockTable
+	davPropsMu sync.Mutex
 }
 
 // Open creates a Google-only service. Empty account state is valid; opening it
@@ -187,7 +189,7 @@ func newServer(ctx context.Context, cfg Config, filesystem core.FileSystem, acco
 	if cfg.MaxFileSize == 0 {
 		cfg.MaxFileSize = math.MaxInt64
 	}
-	s := &Server{fs: filesystem, accounts: accounts, maxFile: cfg.MaxFileSize, gate: make(chan struct{}, 1), done: make(chan struct{})}
+	s := &Server{fs: filesystem, accounts: accounts, maxFile: cfg.MaxFileSize, gate: make(chan struct{}, 1), done: make(chan struct{}), davLocks: newDAVLockTable()}
 	s.security = newSecurity(cfg, admin)
 	lifetime, cancel := context.WithCancel(ctx)
 	s.lifetime, s.cancel = lifetime, cancel

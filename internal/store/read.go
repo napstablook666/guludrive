@@ -13,7 +13,8 @@ import (
 
 // A read handle pins immutable remote metadata until Close. It opens at most
 // one contiguous stream at a time, from its logical position to payload end.
-// Neither Open nor Seek downloads bytes or creates local files.
+// Neither Open nor Seek downloads bytes or creates local files; Read serves
+// complete blocks from the on-disk cache before opening upstream ranges.
 type readHandle struct {
 	mu          sync.Mutex
 	s           *Store
@@ -58,16 +59,22 @@ func (r *readHandle) Read(p []byte) (int, error) {
 		if r.body != nil && r.upstreamPos != r.pos {
 			_ = r.closeStreamLocked()
 		}
+		cStart := part.Carrier.PayloadOffset + (r.pos - part.Plan.Offset)
+		cLimit := part.Carrier.PayloadOffset + part.Carrier.PayloadSize
 		if r.body == nil {
-			body, err := r.s.cfg.Backend.OpenRange(r.ctx, part.Remote, part.Carrier.PayloadOffset+(r.pos-part.Plan.Offset), end-r.pos)
-			if err != nil {
-				if body != nil {
-					_ = body.Close()
+			if r.s.cache != nil {
+				avail := r.s.cache.cachedPrefix(part.Remote, cStart, cLimit, cLimit)
+				want := int(min(int64(len(p)), avail))
+				if want > 0 && r.s.cache.readRange(part.Remote, cStart, p[:want], cLimit) {
+					r.pos += int64(want)
+					total += want
+					p = p[want:]
+					continue
 				}
-				return total, safeError(err, "read")
 			}
-			if body == nil {
-				return total, core.ErrInvalid
+			body, err := r.s.openPartStream(r.ctx, part, cStart, end-r.pos, cLimit)
+			if err != nil {
+				return total, safeError(err, "read")
 			}
 			r.body, r.upstreamPos = body, r.pos
 			closeBody := sync.OnceValue(body.Close)

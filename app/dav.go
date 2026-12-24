@@ -70,18 +70,17 @@ func (s *Server) davHandler() http.Handler {
 			return
 		}
 		switch r.Method {
-		case "OPTIONS", "GET", "HEAD", "PUT", "DELETE", "PROPFIND", "MKCOL", "COPY", "MOVE":
-		default: // No LOCK/UNLOCK, dead properties or PROPPATCH.
+		case "OPTIONS", "GET", "HEAD", "PUT", "DELETE", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK":
+		default:
+			w.Header().Set("Allow", davAllowMethods)
 			httpError(w, r, http.StatusMethodNotAllowed)
 			return
 		}
-		if len(r.Header.Values("If")) != 0 {
-			httpError(w, r, http.StatusNotImplemented)
-			return
-		}
-		conditions, err := requestConditions(r)
-		if err != nil {
-			httpError(w, r, http.StatusBadRequest)
+		if r.Method == "OPTIONS" {
+			w.Header().Set("Allow", davAllowMethods)
+			w.Header().Set("DAV", "1, 2, 3")
+			w.Header().Set("MS-Author-Via", "DAV")
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if r.Method == "COPY" || r.Method == "MOVE" {
@@ -89,6 +88,30 @@ func (s *Server) davHandler() http.Handler {
 				httpError(w, r, http.StatusBadRequest)
 				return
 			}
+		}
+		if r.Method != "LOCK" && r.Method != "UNLOCK" {
+			if !s.checkDAVPreconditions(w, r, p) {
+				return
+			}
+		}
+		switch r.Method {
+		case "LOCK":
+			s.handleDAVLock(w, r, p)
+			return
+		case "UNLOCK":
+			s.handleDAVUnlock(w, r)
+			return
+		case "PROPFIND":
+			s.handleDAVPropfind(w, r, p)
+			return
+		case "PROPPATCH":
+			s.handleDAVProppatch(w, r, p)
+			return
+		}
+		conditions, err := requestConditions(r)
+		if err != nil {
+			httpError(w, r, http.StatusBadRequest)
+			return
 		}
 		meta := &davRequest{length: r.ContentLength, contentType: r.Header.Get("Content-Type"), conditions: conditions}
 		if r.Method == "PUT" {
@@ -119,7 +142,7 @@ func (s *Server) davHandler() http.Handler {
 		if r.Method == "GET" || r.Method == "HEAD" {
 			w.Header().Set("Content-Security-Policy", dataCSP)
 			if r.Method == "HEAD" {
-				if err = s.headFile(w, r, p); err != nil {
+				if err = s.headFile(w, r, p, false); err != nil {
 					status := errorStatus(err)
 					if errors.Is(err, core.ErrIsDir) {
 						status = http.StatusMethodNotAllowed
@@ -138,7 +161,6 @@ func (s *Server) davHandler() http.Handler {
 				return
 			}
 			defer reader.Close()
-			output, r = mp4FileRequest(output, r, entry)
 			response = &fileResponse{ResponseWriter: output, ReadSeeker: reader}
 			output = response
 			meta.reader, meta.entry = davReader{response}, &entry
@@ -146,6 +168,22 @@ func (s *Server) davHandler() http.Handler {
 		}
 		// Keep the mounted URL intact: FileInfo.Path supplies /dav hrefs and
 		// the adapter trims /dav from both source and parsed Destination paths.
+		if r.Method == "DELETE" || r.Method == "MOVE" {
+			tracked := &davStatusWriter{ResponseWriter: output}
+			protocol.ServeHTTP(tracked, r.WithContext(context.WithValue(r.Context(), davRequestKey{}, meta)))
+			if tracked.status >= 200 && tracked.status < 300 {
+				if r.Method == "DELETE" {
+					s.deleteDAVPropsTree(r.Context(), p)
+					s.davLocks.removeTree(p)
+				} else if u, perr := url.Parse(r.Header.Get("Destination")); perr == nil {
+					if dst, derr := davPath(u.Path); derr == nil {
+						s.moveDAVPropsTree(r.Context(), p, dst)
+						s.davLocks.moveTree(p, dst)
+					}
+				}
+			}
+			return
+		}
 		protocol.ServeHTTP(output, r.WithContext(context.WithValue(r.Context(), davRequestKey{}, meta)))
 		if response != nil {
 			response.finish(r)
@@ -153,6 +191,29 @@ func (s *Server) davHandler() http.Handler {
 	})
 	return s.security.dav(s.serialize(mounted))
 }
+
+const davAllowMethods = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK"
+
+type davStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *davStatusWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *davStatusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *davStatusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) validateDestination(r *http.Request) error {
 	values := r.Header.Values("Destination")

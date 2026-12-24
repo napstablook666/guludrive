@@ -155,8 +155,8 @@ func TestSessionAndBasicDAV(t *testing.T) {
 	do("PUT", "/dav/bucket/file.bin", []byte("replacement"), 412, map[string]string{"If-Match": `"stale"`}, true)
 	do("PUT", "/dav/bucket/too-large", bytes.Repeat([]byte("x"), 65), 413, nil, true)
 	headers, _ = do("OPTIONS", "/dav/bucket/file.bin", nil, 204, nil, true)
-	if headers.Get("DAV") != "1, 3" || strings.Contains(headers.Get("Allow"), "LOCK") {
-		t.Fatal("DAV must advertise library class 1/3, not locking")
+	if headers.Get("DAV") != "1, 2, 3" || !strings.Contains(headers.Get("Allow"), "LOCK") || !strings.Contains(headers.Get("Allow"), "PROPPATCH") {
+		t.Fatal("DAV must advertise class 1/2/3 and locking/property methods")
 	}
 	_, body = do("PROPFIND", "/dav/bucket/", nil, 207, map[string]string{"Depth": "1"}, true)
 	if !strings.Contains(string(body), "/dav/bucket/") || !strings.Contains(string(body), "/dav/bucket/file.bin") {
@@ -166,7 +166,16 @@ func TestSessionAndBasicDAV(t *testing.T) {
 	if !strings.Contains(string(body), "/dav/") || !strings.Contains(string(body), "/dav/bucket/") {
 		t.Fatal("root PROPFIND lost the mount or bucket")
 	}
-	do("LOCK", "/dav/bucket/file.bin", nil, 405, nil, true)
+	lockHeaders, _ := do("LOCK", "/dav/bucket/file.bin", []byte(`<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope></D:lockinfo>`), 200, map[string]string{"Content-Type": "application/xml"}, true)
+	lockToken := lockHeaders.Get("Lock-Token")
+	if lockToken == "" {
+		t.Fatal("LOCK did not return a Lock-Token header")
+	}
+	do("PUT", "/dav/bucket/file.bin", []byte("locked"), 423, nil, true)
+	do("PUT", "/dav/bucket/file.bin", []byte("locked"), 423, map[string]string{"If": "[" + etag + "]"}, true)
+	do("PUT", "/dav/bucket/file.bin", []byte("locked"), 412, map[string]string{"If": `["stale"]`}, true)
+	do("LOCK", "/dav/bucket/file.bin", nil, 412, nil, true)
+	do("UNLOCK", "/dav/bucket/file.bin", nil, 204, map[string]string{"Lock-Token": lockToken}, true)
 	do("MOVE", "/dav/bucket/file.bin", nil, 400, map[string]string{"Destination": "https://outside.invalid/dav/bucket/moved.bin"}, true)
 	do("MOVE", "/dav/bucket/file.bin", nil, 412, map[string]string{"Destination": "/dav/bucket/moved.bin", "If-Match": `"stale"`}, true)
 	do("MOVE", "/dav/bucket/file.bin", nil, 201, map[string]string{"Destination": server.URL + "/dav/bucket/moved.bin", "If-Match": etag}, true)
@@ -1120,12 +1129,13 @@ func TestDownloadFirstReadBoundary(t *testing.T) {
 				{name: "precondition", method: "GET", condition: "If-Match", value: `"stale"`, readErr: remote, size: entry.Size, status: 412, noRead: true},
 				{name: "unsatisfiable", method: "GET", byteRange: "bytes=100-101", readErr: remote, size: entry.Size, status: 416, noRead: true},
 				{name: "empty", method: "GET", readErr: remote, size: 0, status: 200, noRead: true},
-				{name: "mp4 range ignored", method: "GET", byteRange: "bytes=1-3", condition: "If-Range", value: `"stale"`, carrierKind: "mp4", size: entry.Size, status: 200, body: string(payload)},
-				{name: "mp4 multipart ignored", method: "GET", byteRange: "bytes=1-3,8-10", carrierKind: "mp4", size: entry.Size, status: 200, body: string(payload)},
-				{name: "mp4 unsatisfiable ignored", method: "GET", byteRange: "bytes=100-101", carrierKind: "mp4", size: entry.Size, status: 200, body: string(payload)},
-				{name: "mp4 head range ignored", method: "HEAD", byteRange: "bytes=1-3", carrierKind: "mp4", size: entry.Size, status: 200, noRead: true},
+				{name: "mp4 stale If-Range full", method: "GET", byteRange: "bytes=1-3", condition: "If-Range", value: `"stale"`, carrierKind: "mp4", size: entry.Size, status: 200, body: string(payload)},
+				{name: "mp4 range", method: "GET", byteRange: "bytes=1-3", carrierKind: "mp4", size: entry.Size, status: 206, body: "own"},
+				{name: "mp4 multipart range", method: "GET", byteRange: "bytes=1-3,8-10", carrierKind: "mp4", size: entry.Size, status: 206},
+				{name: "mp4 unsatisfiable", method: "GET", byteRange: "bytes=100-101", carrierKind: "mp4", size: entry.Size, status: 416, noRead: true},
+				{name: "mp4 head range", method: "HEAD", byteRange: "bytes=1-3", carrierKind: "mp4", size: entry.Size, status: 206, noRead: true},
 				{name: "mp4 first read failure", method: "GET", byteRange: "bytes=1-3", carrierKind: "mp4", readErr: remote, size: entry.Size, status: 502},
-				{name: "mp4 late failure", method: "GET", byteRange: "bytes=1-3", carrierKind: "mp4", readErr: remote, firstBytes: 3, size: entry.Size, status: 200, body: "dow"},
+				{name: "mp4 late failure", method: "GET", byteRange: "bytes=1-3", carrierKind: "mp4", readErr: remote, firstBytes: 3, size: entry.Size, status: 206, body: "own"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					filesystem.readErr, filesystem.firstBytes = tc.readErr, tc.firstBytes
@@ -1166,16 +1176,16 @@ func TestDownloadFirstReadBoundary(t *testing.T) {
 					if tc.body != "" && w.Body.String() != tc.body {
 						t.Fatalf("payload %q, want %q", w.Body.String(), tc.body)
 					}
-					if tc.name == "range success" && (h.Get("Content-Range") != "bytes 1-3/16" || h.Get("Content-Length") != "3" || h.Get("Accept-Ranges") != "bytes") {
+					if (tc.name == "range success" || tc.name == "mp4 range" || tc.name == "mp4 head range") && (h.Get("Content-Range") != "bytes 1-3/16" || h.Get("Content-Length") != "3" || h.Get("Accept-Ranges") != "bytes") {
 						t.Fatal("standard Range metadata lost")
 					}
-					if tc.carrierKind == "mp4" && tc.status == http.StatusOK && (h.Get("Accept-Ranges") != "none" || h.Get("Content-Range") != "" || h.Get("Content-Length") != strconv.FormatInt(tc.size, 10)) {
-						t.Fatalf("MP4 range metadata: Accept-Ranges=%q Content-Range=%q Content-Length=%q", h.Get("Accept-Ranges"), h.Get("Content-Range"), h.Get("Content-Length"))
+					if tc.carrierKind == "mp4" && (tc.status == http.StatusOK || tc.status == http.StatusPartialContent) && h.Get("Accept-Ranges") != "bytes" {
+						t.Fatalf("MP4 Accept-Ranges=%q, want bytes", h.Get("Accept-Ranges"))
 					}
 					if tc.name == "partial n and error" && h.Get("Content-Length") != "7" {
 						t.Fatal("late error must remain a partial, not rewritten successful full response")
 					}
-					if tc.name == "multipart success" {
+					if tc.name == "multipart success" || tc.name == "mp4 multipart range" {
 						kind, params, err := mime.ParseMediaType(h.Get("Content-Type"))
 						if err != nil || kind != "multipart/byteranges" {
 							t.Fatal("missing multipart response")

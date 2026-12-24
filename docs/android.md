@@ -25,7 +25,7 @@
 2. 在 MT 管理器里长按 `start.sh` → 执行（勾选 root），或 `su -c "sh /sdcard/Download/guludrive-android/start.sh"`。脚本会把二进制复制到 `/data/adb/guludrive`，没有 `/data/adb` 时用 `/data/local/tmp/guludrive`；`/sdcard` 通常不允许执行程序。
 3. 手机浏览器打开 `http://127.0.0.1:8787/`，初始化管理员并登录；在设置里连接 Google 账号。
 4. 外部播放器（VidHub / Infuse / nPlayer / VLC / Reex 等）添加 WebDAV：`http://127.0.0.1:8787/dav`，用户名和密码用 GulUDrive 管理员凭据（Basic Auth）。
-5. 大文件保持默认 BMP 分段（150 MB），可拖动进度、断点续传；MP4 载体不支持 Range，长片播放不要切到 MP4。
+5. BMP（默认 150 MB 分段）和 MP4 载体均支持 Range、拖动进度与断点续传；服务端磁盘分块缓存会缓存已读块，在线播放重复拖动更流畅。WebDAV 同时支持 `LOCK`/`If` 与 `PROPPATCH` 扩展属性，兼容 AutoSync、挂载盘和外部播放器。
 
 停止与状态：
 

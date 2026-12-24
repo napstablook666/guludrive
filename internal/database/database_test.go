@@ -23,7 +23,7 @@ func TestDatabaseSmoke(t *testing.T) {
 		"PRAGMA foreign_keys": 1,
 		"PRAGMA synchronous":  2,
 		"PRAGMA busy_timeout": 5000,
-		"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'":                         6,
+		"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'":                         7,
 		`SELECT count(*) FROM pragma_table_info('objects') WHERE name='parts' AND "notnull"=1`:                       1,
 		"SELECT count(*) FROM entries WHERE id=1 AND parent IS NULL AND name='' AND dir=1 AND mtime=0 AND version=1": 1,
 	} {

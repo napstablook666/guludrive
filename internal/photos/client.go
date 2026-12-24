@@ -568,6 +568,15 @@ func (b *Client) DownloadURL(ctx context.Context, object core.RemoteObject) (str
 // bounded, but upstream transfer may extend beyond the requested end until Close.
 // RPC credentials are never forwarded to content URLs or their redirects.
 func (b *Client) OpenRange(ctx context.Context, object core.RemoteObject, offset, length int64) (io.ReadCloser, error) {
+	return b.OpenRangePrefix(ctx, object, offset, length, nil)
+}
+
+// OpenRangePrefix behaves like OpenRange. When upstream ignores Range and
+// returns the full byte stream, it writes carrier bytes [0, offset) into
+// prefixSink as they are skipped so callers can cache them instead of dropping
+// them. The sink never receives more than offset bytes; sink errors only
+// disable the sink and never affect the returned stream.
+func (b *Client) OpenRangePrefix(ctx context.Context, object core.RemoteObject, offset, length int64, prefixSink io.Writer) (io.ReadCloser, error) {
 	if !identifier(object.ID) || !identifier(object.AccountID) || object.Size <= 0 || object.Size > b.maxDownload || offset < 0 || length < 0 || offset > object.Size || length > object.Size-offset {
 		return nil, core.ErrInvalid
 	}
@@ -633,7 +642,7 @@ func (b *Client) OpenRange(ctx context.Context, object core.RemoteObject, offset
 			resp.Body.Close()
 			return nil, &core.RemoteError{Operation: "download", Stage: "http_response", UpstreamStatus: resp.StatusCode, Reason: "rejected"}
 		}
-		body := &rangeBody{ctx: ctx, body: resp.Body, skip: skip, remaining: length}
+		body := &rangeBody{ctx: ctx, body: resp.Body, skip: skip, remaining: length, prefixSink: prefixSink}
 		body.stop = context.AfterFunc(ctx, func() { _ = body.closeBody() })
 		if err := ctx.Err(); err != nil {
 			_ = body.Close()
@@ -674,15 +683,30 @@ func matchesContentRange(value string, offset, end, size int64) bool {
 // rangeBody discards any full-response prefix, then bounds reads without
 // buffering the carrier or probing beyond the requested range.
 type rangeBody struct {
-	ctx       context.Context
-	body      io.ReadCloser
-	skip      int64
-	remaining int64
-	stop      func() bool
-	closeOnce sync.Once
-	closeErr  error
+	ctx        context.Context
+	body       io.ReadCloser
+	skip       int64
+	remaining  int64
+	prefixSink io.Writer
+	stop       func() bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
+// prefixWriter forwards skipped upstream prefix bytes to a cache writer. Any
+// cache write failure disables caching for the rest of this stream.
+type prefixWriter struct{ sink *io.Writer }
+
+func (w *prefixWriter) Write(p []byte) (int, error) {
+	if w.sink == nil || *w.sink == nil {
+		return len(p), nil
+	}
+	n, err := (*w.sink).Write(p)
+	if err != nil || n != len(p) {
+		*w.sink = nil
+	}
+	return len(p), nil
+}
 func (r *rangeBody) closeBody() error {
 	r.closeOnce.Do(func() {
 		if err := r.body.Close(); err != nil {
@@ -710,7 +734,11 @@ func (r *rangeBody) Read(p []byte) (int, error) {
 	}
 	if r.skip > 0 {
 		// CopyN uses a bounded scratch buffer and never reads past the prefix.
-		n, err := io.CopyN(io.Discard, &contextReader{ctx: r.ctx, r: r.body}, r.skip)
+		var dst io.Writer = io.Discard
+		if r.prefixSink != nil {
+			dst = &prefixWriter{sink: &r.prefixSink}
+		}
+		n, err := io.CopyN(dst, &contextReader{ctx: r.ctx, r: r.body}, r.skip)
 		r.skip -= n
 		if e := r.ctx.Err(); e != nil {
 			_ = r.Close()

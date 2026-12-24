@@ -15,6 +15,9 @@ func (s *Store) cleanup() {
 	defer ticker.Stop()
 	for {
 		_ = s.collect(s.ctx)
+		if s.cache != nil && s.cache.used.Load() > s.cache.budget {
+			s.cache.evict()
+		}
 		select {
 		case <-s.ctx.Done():
 			return

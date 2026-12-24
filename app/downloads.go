@@ -467,7 +467,6 @@ func (s *Server) signedDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fileHeaders(w, entry)
-	w, r = mp4FileRequest(w, r, entry)
 	if r.Method == http.MethodHead {
 		http.ServeContent(w, r, entry.Name, entry.ModTime, io.NewSectionReader(bytes.NewReader(nil), 0, entry.Size))
 	} else {

@@ -40,15 +40,15 @@ type Store struct {
 	mutationMu sync.Mutex
 	// stateMu protects lifecycle, sessions, handles and remote-object pins.
 	// Read lookup/pinning and cleanup claims share this short lock.
-	stateMu   sync.Mutex
-	ops       sync.WaitGroup
-	closed    bool
-	closeDone chan struct{}
-	closeErr  error
-	leases    map[int64]int
-	sessions  map[*writeSession]struct{}
-	handles   map[*readHandle]struct{}
-
+	stateMu     sync.Mutex
+	ops         sync.WaitGroup
+	closed      bool
+	closeDone   chan struct{}
+	closeErr    error
+	leases      map[int64]int
+	sessions    map[*writeSession]struct{}
+	handles     map[*readHandle]struct{}
+	cache       *readCache
 	db          *sql.DB
 	cfg         Config
 	cleanupDone chan struct{}
@@ -80,6 +80,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	s := &Store{db: cfg.DB, cfg: cfg, ctx: lifetime, cancel: cancel, closeDone: make(chan struct{}), cleanupDone: make(chan struct{}), leases: map[int64]int{}, sessions: map[*writeSession]struct{}{}, handles: map[*readHandle]struct{}{}}
+	s.cache = newReadCache(filepath.Join(cfg.DataDir, "cache"))
 	if err = s.recover(ctx); err != nil {
 		cancel()
 		return nil, err

@@ -36,7 +36,7 @@
 | **BMP（默认）** | 150 MB | 100–150 MB | 150 MB |
 | MP4 | 6 GB | 1–9 GB | 9 GB |
 
-**MP4 不支持断点续传**
+BMP 与 MP4 载体均支持 HTTP Range、断点续传和在线预览拖动。服务端内置磁盘分块缓存（`DataDir/cache`），重复读取与拖动进度条可直接命中本地缓存；Google 原始视频源忽略 Range 时，被跳过的前缀也会自动写入缓存，避免反复下载。WebDAV 支持 `LOCK`/`UNLOCK`、`If` 条件头、`PROPPATCH` 扩展属性与未知长度（`chunked`）PUT。
 
 ## 下载
 

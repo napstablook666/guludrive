@@ -305,8 +305,9 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		apiFailure(w, err)
 		return
 	}
+	inline := r.URL.Query().Get("inline") == "1"
 	if r.Method == http.MethodHead {
-		if err = s.headFile(w, r, p); err != nil {
+		if err = s.headFile(w, r, p, inline); err != nil {
 			apiFailure(w, err)
 		}
 		return
@@ -317,26 +318,93 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer reader.Close()
-	fileHeaders(w, entry)
-	w, r = mp4FileRequest(w, r, entry)
+	fileHeadersFor(w, entry, inline)
 	response := &fileResponse{ResponseWriter: w, ReadSeeker: reader}
 	http.ServeContent(response, r, entry.Name, entry.ModTime, response)
 	response.finish(r)
 }
 
 func fileHeaders(w http.ResponseWriter, entry core.Entry) {
+	fileHeadersFor(w, entry, false)
+}
+
+// previewMediaType allowlists formats browsers can render inside sandboxed
+// inline responses. HTML, SVG and script-capable formats never preview inline.
+func previewMediaType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	case ".avif":
+		return "image/avif"
+	case ".ico":
+		return "image/x-icon"
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".mov":
+		return "video/quicktime"
+	case ".webm":
+		return "video/webm"
+	case ".ogv":
+		return "video/ogg"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".aac":
+		return "audio/aac"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg", ".opus":
+		return "audio/ogg"
+	case ".wav":
+		return "audio/wav"
+	}
+	return ""
+}
+
+func fileHeadersFor(w http.ResponseWriter, entry core.Entry, inline bool) {
 	kind := entry.ContentType
+	disposition := "attachment"
+	if inline {
+		if preview := previewMediaType(entry.Name); preview != "" {
+			kind, disposition = preview, "inline"
+		} else {
+			inline = false
+		}
+	}
 	if kind == "" {
+		if guessed := mime.TypeByExtension(strings.ToLower(path.Ext(entry.Name))); guessed != "" {
+			kind = guessed
+		} else {
+			kind = "application/octet-stream"
+		}
+	} else if mediaType, _, err := mime.ParseMediaType(kind); err == nil {
+		kind = mediaType
+	} else {
 		kind = "application/octet-stream"
 	}
 	w.Header().Set("ETag", entry.ETag())
 	w.Header().Set("Content-Type", kind)
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": entry.Name}))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": entry.Name}))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if disposition == "inline" {
+		w.Header().Set("Cache-Control", "private, no-cache")
+	}
 }
 
 // HEAD needs only metadata. ServeContent supplies standard validators and
 // lengths from this metadata-only section; HEAD never reads its empty backing.
-func (s *Server) headFile(w http.ResponseWriter, r *http.Request, p string) error {
+func (s *Server) headFile(w http.ResponseWriter, r *http.Request, p string, inline bool) error {
 	entry, err := s.fs.Stat(r.Context(), p)
 	if err != nil {
 		return err
@@ -344,8 +412,7 @@ func (s *Server) headFile(w http.ResponseWriter, r *http.Request, p string) erro
 	if entry.IsDir {
 		return core.ErrIsDir
 	}
-	fileHeaders(w, entry)
-	w, r = mp4FileRequest(w, r, entry)
+	fileHeadersFor(w, entry, inline)
 	http.ServeContent(w, r, entry.Name, entry.ModTime, io.NewSectionReader(bytes.NewReader(nil), 0, entry.Size))
 	return nil
 }

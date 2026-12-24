@@ -12,42 +12,6 @@ import (
 
 const maxDownloadPreamble = 64 << 10
 
-// mp4FileRequest disables client range handling only for a consistently
-// manifest-identified MP4 carrier. Clone the request so other handlers retain
-// the original headers and all non-Range preconditions keep standard semantics.
-func mp4FileRequest(w http.ResponseWriter, r *http.Request, entry core.Entry) (http.ResponseWriter, *http.Request) {
-	if entry.CarrierKind != "mp4" {
-		return w, r
-	}
-	r = r.Clone(r.Context())
-	r.Header.Del("Range")
-	r.Header.Del("If-Range")
-	return &acceptRangesNoneWriter{ResponseWriter: w}, r
-}
-
-// acceptRangesNoneWriter overrides ServeContent at the commit boundary. Error
-// responses must retain fileResponse.finish's stripped file headers.
-type acceptRangesNoneWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *acceptRangesNoneWriter) WriteHeader(status int) {
-	w.status = status
-	if status == http.StatusOK || status == http.StatusPartialContent {
-		w.Header().Set("Accept-Ranges", "none")
-	}
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *acceptRangesNoneWriter) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-		w.Header().Set("Accept-Ranges", "none")
-	}
-	return w.ResponseWriter.Write(p)
-}
-
 // fileResponse keeps ServeContent's successful headers and multipart preamble
 // private until a logical payload Read succeeds. It never pre-reads the VFS or
 // buffers payload. ServeContent still owns all ranges and preconditions.
