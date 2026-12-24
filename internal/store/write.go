@@ -364,6 +364,223 @@ func (s *Store) inspectCarrier(p string, expected core.Carrier) error {
 	return nil
 }
 
+// maxParallelPartUploads bounds concurrent pack+upload workers per file. Each
+// worker owns a private part index and temporary file; only the calling goroutine
+// mutates the manifest and writes SQLite, keeping receipts race-free and durable.
+const maxParallelPartUploads = 3
+
+type partBatchResult struct {
+	index   int
+	carrier core.Carrier
+	remote  core.RemoteObject
+	err     error
+}
+
+func (s *Store) packOnePart(ctx context.Context, spool, dst string, plan core.PartPlan) (core.Carrier, error) {
+	// Packing has no durable SHA-1 receipt yet. Rebuild known-unsent output
+	// from the full raw spool; Inspect intentionally never hashes payloads.
+	for _, p := range []string{dst + ".packing", dst} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return core.Carrier{}, safeError(err, "discard unsealed part")
+		}
+	}
+	carrier, err := s.cfg.Packer.PackPart(ctx, spool, dst, plan)
+	if err != nil {
+		return core.Carrier{}, safeError(err, "pack part")
+	}
+	carrier.Path = dst
+	if err = syncFile(dst); err == nil {
+		err = syncDirectory(filepath.Dir(dst))
+	}
+	if err == nil {
+		err = s.inspectCarrier(dst, carrier)
+	}
+	if err != nil {
+		return core.Carrier{}, safeError(err, "seal part")
+	}
+	return carrier, nil
+}
+
+func (s *Store) uploadParts(ctx context.Context, id string, j intent, o objectRecord) error {
+	if j.spool != filepath.Join(s.cfg.DataDir, "temp", id+".raw") {
+		return core.ErrInvalid
+	}
+	count := len(o.manifest.Parts)
+	dsts := make([]string, count)
+	todo := make([]int, 0, count)
+	for i := 0; i < count; i++ {
+		state := o.manifest.Parts[i].UploadState
+		switch state {
+		case "confirmed":
+			continue
+		case "uploading", "uncertain":
+			// Fail closed before starting any new upload in this job.
+			return core.ErrUncertain
+		case "queued", "packing", "sealed":
+		default:
+			return core.ErrInvalid
+		}
+		dst, err := s.partPath(id, i)
+		if err != nil {
+			return err
+		}
+		dsts[i] = dst
+		todo = append(todo, i)
+	}
+
+	for start := 0; start < len(todo); start += maxParallelPartUploads {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(start+maxParallelPartUploads, len(todo))
+		batch := todo[start:end]
+
+		// Stage 1: pack unsealed parts concurrently into disjoint carrier files.
+		var packIdx []int
+		needPersist := false
+		for _, i := range batch {
+			p := &o.manifest.Parts[i]
+			p.Carrier.Path = dsts[i]
+			if p.UploadState == "sealed" {
+				continue
+			}
+			p.UploadState = "packing"
+			packIdx = append(packIdx, i)
+			needPersist = true
+		}
+		if needPersist {
+			if err := saveManifest(ctx, s.db, o); err != nil {
+				return err
+			}
+		}
+		packResults := make(chan partBatchResult, len(packIdx))
+		for _, i := range packIdx {
+			go func(i int, plan core.PartPlan, dst string) {
+				carrier, err := s.packOnePart(ctx, j.spool, dst, plan)
+				packResults <- partBatchResult{index: i, carrier: carrier, err: err}
+			}(i, o.manifest.Parts[i].Plan, dsts[i])
+		}
+		var packErr error
+		for range packIdx {
+			res := <-packResults
+			p := &o.manifest.Parts[res.index]
+			if res.err != nil {
+				p.UploadState = "queued"
+				if packErr == nil {
+					packErr = res.err
+				}
+				continue
+			}
+			candidate := *p
+			candidate.Carrier = res.carrier
+			if !validPartCarrier(candidate) {
+				p.UploadState = "queued"
+				if packErr == nil {
+					packErr = core.ErrInvalid
+				}
+				continue
+			}
+			p.Carrier = res.carrier
+			p.Carrier.Path = dsts[res.index]
+			p.UploadState = "sealed"
+		}
+		if len(packIdx) > 0 {
+			_ = saveManifest(context.Background(), s.db, o)
+		}
+		if packErr != nil {
+			return packErr
+		}
+		for _, i := range batch {
+			p := &o.manifest.Parts[i]
+			if p.UploadState != "sealed" {
+				return core.ErrInvalid
+			}
+			p.Carrier.Path = dsts[i]
+			if err := s.inspectCarrier(dsts[i], p.Carrier); err != nil {
+				return safeError(err, "sealed part")
+			}
+		}
+
+		// Stage 2: durably mark the whole batch uploading before any remote request.
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		for _, i := range batch {
+			o.manifest.Parts[i].UploadState = "uploading"
+		}
+		err = saveManifest(ctx, tx, o)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, "UPDATE jobs SET state='uploading',album=?,updated=? WHERE id=?", j.album.ID, time.Now().UnixNano(), id)
+		}
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+
+		// Stage 3: upload the batch concurrently. Workers only touch their own
+		// file and immutable inputs and report back over a buffered channel.
+		workCtx, cancelWork := context.WithCancel(ctx)
+		uploadResults := make(chan partBatchResult, len(batch))
+		for _, i := range batch {
+			carrier := o.manifest.Parts[i].Carrier
+			go func(i int, carrier core.Carrier) {
+				remote, uploadErr := s.cfg.Backend.Upload(workCtx, core.UploadRequest{OperationID: fmt.Sprintf("%s.%d", id, i), Album: j.album, Carrier: carrier, Filename: path.Base(j.p)})
+				uploadResults <- partBatchResult{index: i, remote: remote, err: uploadErr}
+			}(i, carrier)
+		}
+		collected := make(map[int]partBatchResult, len(batch))
+		for range batch {
+			res := <-uploadResults
+			collected[res.index] = res
+		}
+		siblingCanceled := workCtx.Err() != nil && ctx.Err() == nil
+		cancelWork()
+
+		// Stage 4: journal every confirmed receipt before reporting any error.
+		var firstErr error
+		stateDirty := false
+		for _, i := range batch {
+			res := collected[i]
+			p := &o.manifest.Parts[i]
+			if res.err == nil {
+				if err := s.recordUpload(j, o, i, res.remote); err != nil && firstErr == nil {
+					firstErr = core.ErrUncertain
+				}
+				continue
+			}
+			p.UploadState = "sealed"
+			stateDirty = true
+			uncertain := unknownResult(ctx, res.err)
+			if siblingCanceled && errors.Is(res.err, context.Canceled) && !errors.Is(res.err, core.ErrUncertain) {
+				uncertain = false
+			}
+			if uncertain {
+				p.UploadState = "uncertain"
+			}
+			if firstErr == nil {
+				diagnostic := safeError(res.err, "upload")
+				if uncertain {
+					diagnostic = errors.Join(core.ErrUncertain, diagnostic)
+				}
+				firstErr = diagnostic
+			}
+		}
+		if firstErr != nil {
+			if stateDirty {
+				if saveErr := saveManifest(context.Background(), s.db, o); saveErr != nil {
+					return core.ErrUncertain
+				}
+			}
+			return firstErr
+		}
+	}
+	return nil
+}
+
 func (s *Store) finish(ctx context.Context, id string) (core.Entry, error) {
 	j, err := s.intent(ctx, id)
 	if err != nil {
@@ -390,101 +607,8 @@ func (s *Store) finish(ctx context.Context, id string) (core.Entry, error) {
 	if o.account != j.album.AccountID || o.manifest.LogicalSize != j.carrier.PayloadSize || o.manifest.LogicalSize > s.cfg.MaxFileSize || (o.state != "staging" && o.state != "live") {
 		return core.Entry{}, core.ErrInvalid
 	}
-	for i := range o.manifest.Parts {
-		part := &o.manifest.Parts[i]
-		if part.UploadState == "confirmed" {
-			continue
-		}
-		if part.UploadState == "uploading" || part.UploadState == "uncertain" {
-			return core.Entry{}, core.ErrUncertain
-		}
-		if err = ctx.Err(); err != nil {
-			return core.Entry{}, err
-		}
-		dst, err := s.partPath(id, i)
-		if err != nil {
-			return core.Entry{}, err
-		}
-		if j.spool != filepath.Join(s.cfg.DataDir, "temp", id+".raw") {
-			return core.Entry{}, core.ErrInvalid
-		}
-		if part.UploadState == "queued" || part.UploadState == "packing" {
-			part.UploadState = "packing"
-			if err = saveManifest(ctx, s.db, o); err != nil {
-				return core.Entry{}, err
-			}
-			// Packing has no durable SHA-1 receipt yet. Rebuild known-unsent output
-			// from the full raw spool; Inspect intentionally never hashes payloads.
-			for _, p := range []string{dst + ".packing", dst} {
-				if err = os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return core.Entry{}, safeError(err, "discard unsealed part")
-				}
-			}
-			carrier, err := s.cfg.Packer.PackPart(ctx, j.spool, dst, part.Plan)
-			if err != nil {
-				return core.Entry{}, safeError(err, "pack part")
-			}
-			carrier.Path = dst
-			part.Carrier = carrier
-			if !validPartCarrier(*part) {
-				return core.Entry{}, core.ErrInvalid
-			}
-			if err = syncFile(dst); err == nil {
-				err = syncDirectory(filepath.Dir(dst))
-			}
-			if err == nil {
-				err = s.inspectCarrier(dst, carrier)
-			}
-			if err != nil {
-				return core.Entry{}, safeError(err, "seal part")
-			}
-			part.UploadState = "sealed"
-			if err = saveManifest(ctx, s.db, o); err != nil {
-				return core.Entry{}, err
-			}
-		}
-		if part.UploadState != "sealed" {
-			return core.Entry{}, core.ErrInvalid
-		}
-		part.Carrier.Path = dst
-		if err = s.inspectCarrier(dst, part.Carrier); err != nil {
-			return core.Entry{}, safeError(err, "sealed part")
-		}
-		part.UploadState = "uploading"
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return core.Entry{}, err
-		}
-		err = saveManifest(ctx, tx, o)
-		if err == nil {
-			_, err = tx.ExecContext(ctx, "UPDATE jobs SET state='uploading',album=?,updated=? WHERE id=?", j.album.ID, time.Now().UnixNano(), id)
-		}
-		if err == nil {
-			err = tx.Commit()
-		} else {
-			_ = tx.Rollback()
-		}
-		if err != nil {
-			return core.Entry{}, err
-		}
-		remote, uploadErr := s.cfg.Backend.Upload(ctx, core.UploadRequest{OperationID: fmt.Sprintf("%s.%d", id, i), Album: j.album, Carrier: part.Carrier, Filename: path.Base(j.p)})
-		if uploadErr != nil {
-			part.UploadState = "sealed"
-			if unknownResult(ctx, uploadErr) {
-				part.UploadState = "uncertain"
-			}
-			if err = saveManifest(context.Background(), s.db, o); err != nil {
-				return core.Entry{}, core.ErrUncertain
-			}
-			diagnostic := safeError(uploadErr, "upload")
-			if part.UploadState == "uncertain" {
-				diagnostic = errors.Join(core.ErrUncertain, diagnostic)
-			}
-			return core.Entry{}, diagnostic
-		}
-		if err = s.recordUpload(j, o, i, remote); err != nil {
-			return core.Entry{}, core.ErrUncertain
-		}
+	if err = s.uploadParts(ctx, id, j, o); err != nil {
+		return core.Entry{}, err
 	}
 	if err = validateManifest(o.manifest, o.account, true); err != nil {
 		return core.Entry{}, err

@@ -45,3 +45,10 @@ jobs:
         env:
           CGO_ENABLED: '1'
         run: go test -race ./app ./internal/store ./internal/photos -count=1
+      - name: Upload built Web dist for visual QA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: internal/webui/dist
+          retention-days: 3

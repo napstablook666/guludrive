@@ -1196,3 +1196,86 @@ func TestStreamingCancellationAndInterruptedTrash(t *testing.T) {
 		t.Fatal(o, err)
 	}
 }
+
+type overlapPacker struct {
+	fakePacker
+	mu       sync.Mutex
+	inFlight int
+	peak     int
+}
+
+func (p *overlapPacker) PackPart(ctx context.Context, src, dst string, plan core.PartPlan) (core.Carrier, error) {
+	p.mu.Lock()
+	p.inFlight++
+	if p.inFlight > p.peak {
+		p.peak = p.inFlight
+	}
+	p.mu.Unlock()
+	time.Sleep(3 * time.Millisecond)
+	c, err := p.fakePacker.PackPart(ctx, src, dst, plan)
+	p.mu.Lock()
+	p.inFlight--
+	p.mu.Unlock()
+	return c, err
+}
+
+func TestParallelPartUploadOverlapsAndJournalsReceipts(t *testing.T) {
+	s, b := newTestStore(t)
+	op := &overlapPacker{}
+	s.cfg.Packer = op
+	payload := "0123456789abcdefghijklmnopqrstuvwxyz" // 9 fake parts across 3 batches
+	put(t, s, "/bucket/parallel", payload)
+	op.mu.Lock()
+	peak := op.peak
+	op.mu.Unlock()
+	if peak < 2 {
+		t.Fatalf("packing did not overlap: peak=%d", peak)
+	}
+	o := objectAt(t, s, "/bucket/parallel")
+	seen := map[string]bool{}
+	for i, part := range o.manifest.Parts {
+		if part.UploadState != "confirmed" || part.Remote.ID == "" || seen[part.Remote.ID] {
+			t.Fatalf("part %d receipt not confirmed uniquely: %+v", i, part)
+		}
+		seen[part.Remote.ID] = true
+	}
+	b.mu.Lock()
+	uploads := len(b.uploads)
+	b.mu.Unlock()
+	if uploads != len(o.manifest.Parts) || get(t, s, "/bucket/parallel") != payload {
+		t.Fatalf("payload or upload count mismatch: uploads=%d parts=%d", uploads, len(o.manifest.Parts))
+	}
+}
+
+func TestParallelPartUploadJournalsSiblingSuccessOnFailure(t *testing.T) {
+	s, b := newTestStore(t)
+	ctx := context.Background()
+	w := writer(t, s, "/bucket/partial-parallel", "abcdefghijklmnop") // 4 parts -> first batch of 3
+	b.mu.Lock()
+	b.uploadErr = func(r core.UploadRequest) error {
+		if strings.HasSuffix(r.OperationID, ".1") {
+			return errors.Join(core.ErrUncertain, errors.New("provider uncertain"))
+		}
+		return nil
+	}
+	b.mu.Unlock()
+	if _, err := w.Commit(ctx); !errors.Is(err, core.ErrUncertain) {
+		t.Fatalf("expected uncertain error, got %v", err)
+	}
+	j, err := s.intent(ctx, w.(*writeSession).id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.object(ctx, j.object.Int64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.manifest.Parts[1].UploadState != "uncertain" {
+		t.Fatalf("failed part must be uncertain, got %s", o.manifest.Parts[1].UploadState)
+	}
+	// Every sibling that completed Upload successfully must have its receipt journaled.
+	siblingOK := o.manifest.Parts[0].UploadState == "confirmed" && o.manifest.Parts[2].UploadState == "confirmed"
+	if !siblingOK {
+		t.Fatalf("sibling receipts lost: parts=%+v", o.manifest.Parts)
+	}
+}

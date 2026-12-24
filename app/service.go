@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/gofrs/flock"
@@ -323,6 +324,16 @@ func (s *Server) serialize(next http.Handler) http.Handler {
 		if r.URL.Path == "/api/session" || (r.URL.Path == "/api/gdirect/refresh" && r.Method == http.MethodPost) {
 			next.ServeHTTP(w, r)
 			return
+		}
+		// DAV lock and dead-property handlers never mutate the namespace; keeping
+		// them off the transport gate prevents AutoSync's concurrent se:meta
+		// PROPPATCH and lock refreshes from blocking behind a multi-GB upload.
+		if r.URL.Path != "/api" && strings.HasPrefix(r.URL.Path, "/dav") {
+			switch r.Method {
+			case "LOCK", "UNLOCK", "PROPPATCH":
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 		select {
 		case s.gate <- struct{}{}:

@@ -321,3 +321,63 @@ func TestWebDAVChunkedPUTAndConcurrentSync(t *testing.T) {
 		}
 	}
 }
+
+func TestDAVMetadataBypassesOccupiedUploadGate(t *testing.T) {
+	filesystem := &smokeFS{files: map[string]smokeFile{
+		"/bucket":           {entry: core.Entry{ID: 1, Path: "/bucket", Name: "bucket", IsDir: true}},
+		"/bucket/video.bin": {entry: core.Entry{ID: 2, Path: "/bucket/video.bin", Name: "video.bin", Size: 4, ModTime: time.Unix(1700000000, 0).UTC()}, data: []byte("abcd")},
+	}}
+	s, err := newTestServer(t, Config{}, filesystem, smokeAccounts{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(context.Background())
+
+	// Simulate a long multi-GB upload holding the transport mutation gate.
+	s.gate <- struct{}{}
+	defer func() {
+		select {
+		case <-s.gate:
+		default:
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		check := func(method, target, body string, want int, headers map[string]string) error {
+			r := httptest.NewRequest(method, "http://guludrive.test"+target, strings.NewReader(body))
+			r.SetBasicAuth("admin", "test-password")
+			for k, v := range headers {
+				r.Header.Set(k, v)
+			}
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			if w.Code != want {
+				return fmt.Errorf("%s %s: status %d, want %d (%s)", method, target, w.Code, want, w.Body.String())
+			}
+			return nil
+		}
+		if err := check("PROPPATCH", "/dav/bucket/video.bin", `<D:propertyupdate xmlns:D="DAV:" xmlns:S="se:"><D:set><D:prop><S:meta>v1</S:meta></D:prop></D:set></D:propertyupdate>`, 207, map[string]string{"Content-Type": "application/xml"}); err != nil {
+			done <- err
+			return
+		}
+		if err := check("LOCK", "/dav/bucket/lock-null.bin", `<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`, 201, map[string]string{"Content-Type": "application/xml"}); err != nil {
+			done <- err
+			return
+		}
+		if err := check("GET", "/dav/bucket/video.bin", "", 200, nil); err != nil {
+			done <- err
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("DAV PROPPATCH/LOCK/GET blocked behind occupied upload gate")
+	}
+}
