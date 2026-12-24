@@ -36,6 +36,7 @@ const props = withDefaults(
 )
 const emit = defineEmits<{
   toggle: [entry: Entry]
+  selectRange: [entry: Entry]
   toggleAll: []
   open: [entry: Entry]
   contextmenu: [entry: Entry, event: MouseEvent]
@@ -78,7 +79,8 @@ function monogram(entry: Entry): string {
 }
 function onRowClick(entry: Entry, event: MouseEvent): void {
   if (props.disabled) return
-  if (event.ctrlKey || event.metaKey || event.shiftKey) emit('toggle', entry)
+  if (event.shiftKey) emit('selectRange', entry)
+  else if (event.ctrlKey || event.metaKey) emit('toggle', entry)
   else emit('open', entry)
 }
 function onContextMenu(entry: Entry, event: MouseEvent): void {

@@ -232,10 +232,28 @@ function goPath(event: MouseEvent, path: string): void {
   if (path !== currentPath.value) navigate('files', path)
 }
 
+const anchorPath = ref('')
 function toggle(entry: Entry): void {
+  anchorPath.value = entry.path
   const next = new Set(selected.value)
   if (next.has(entry.path)) next.delete(entry.path)
   else next.add(entry.path)
+  selected.value = next
+}
+
+function selectRange(entry: Entry): void {
+  const list = filtered.value
+  const target = list.findIndex((item) => item.path === entry.path)
+  if (target < 0) return
+  const start = list.findIndex((item) => item.path === anchorPath.value)
+  if (start < 0) {
+    toggle(entry)
+    return
+  }
+  const from = Math.min(start, target)
+  const to = Math.max(start, target)
+  const next = new Set(selected.value)
+  for (let i = from; i <= to; i++) next.add(list[i].path)
   selected.value = next
 }
 
@@ -909,6 +927,7 @@ onBeforeUnmount(() => {
                 :sort-asc="sortAsc"
                 :thumbnails="thumbnails"
                 @toggle="toggle"
+                @select-range="selectRange"
                 @toggle-all="toggleAll"
                 @open="open"
                 @contextmenu="onContextMenu"
