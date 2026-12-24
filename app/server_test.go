@@ -1773,7 +1773,7 @@ func TestDownloadModeStartup(t *testing.T) {
 	}
 }
 
-func newTestServer(t *testing.T, cfg Config, filesystem core.FileSystem, accounts core.Accounts, db *sql.DB) (*Server, error) {
+func newTestServer(t testing.TB, cfg Config, filesystem core.FileSystem, accounts core.Accounts, db *sql.DB) (*Server, error) {
 	t.Helper()
 	if cfg.DataDir == "" {
 		cfg.DataDir = t.TempDir()

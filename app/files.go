@@ -368,6 +368,8 @@ func previewMediaType(name string) string {
 		return "audio/ogg"
 	case ".wav":
 		return "audio/wav"
+	case ".txt", ".md", ".json", ".log", ".csv":
+		return "text/plain"
 	}
 	return ""
 }

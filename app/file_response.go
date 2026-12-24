@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/http"
 	"sync"
-
-	"guludrive/core"
 )
 
 const maxDownloadPreamble = 64 << 10
