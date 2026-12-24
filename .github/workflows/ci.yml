@@ -28,7 +28,9 @@ jobs:
       - name: Provide minimal embed stub for backend tests
         run: |
           mkdir -p internal/webui/dist
-          printf '<!doctype html><script type="module"></script>\n' > internal/webui/dist/index.html
+          printf '<!doctype html><script type="module" src="/assets/app.js"></script>\n' > internal/webui/dist/index.html
+      - name: Fetch licensed Web fonts
+        run: bash scripts/fetch-fonts.sh
       - name: Go vet
         run: go vet ./...
       - name: Go backend, store, media and protocol tests

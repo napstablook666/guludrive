@@ -1,53 +1,65 @@
 <script setup lang="ts">
-import { ChevronRight, Folder, LoaderCircle } from '@lucide/vue'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { ChevronRight, Folder, FolderOpen, LoaderCircle } from '@lucide/vue'
+import { computed, onMounted, reactive, watch } from 'vue'
 import type { Entry } from '../api/models'
-import { folderTreeChildren, loadFolderTree, routeURL } from '../state/navigation'
+import { folderTreeChildren, loadFolderTree, route, routeURL } from '../state/navigation'
+import { bucketAccounts } from '../state/workspace'
 
 const props = withDefaults(defineProps<{ path: string; depth?: number }>(), { depth: 0 })
 const emit = defineEmits<{ navigate: [] }>()
 
-const expandedPaths = reactive(new Set<string>(props.depth === 0 ? [props.path] : []))
-const loading = ref(false)
+const manualOpen = reactive(new Map<string, boolean>())
+const loadingPaths = reactive(new Set<string>())
 const children = computed<Entry[]>(() => folderTreeChildren.get(props.path) ?? [])
 
-async function loadFor(path: string): Promise<void> {
-  try {
-    await loadFolderTree(path)
-  } catch {
-    // Tree stays quiet on listing errors; main view reports them.
-  }
-}
-async function toggleNode(path: string): Promise<void> {
-  if (expandedPaths.has(path)) {
-    expandedPaths.delete(path)
-    return
-  }
-  expandedPaths.add(path)
-  if (!folderTreeChildren.has(path)) {
-    loading.value = true
-    await loadFor(path)
-    loading.value = false
-  }
+function isOpen(dir: Entry): boolean {
+  const override = manualOpen.get(dir.path)
+  if (override !== undefined) return override
+  return route.value.path === dir.path || route.value.path.startsWith(dir.path + '/')
 }
 
-onMounted(() => {
-  if (props.depth === 0 && !folderTreeChildren.has(props.path)) void loadFor(props.path)
-})
+function ensureLoaded(path: string): void {
+  if (folderTreeChildren.has(path) || loadingPaths.has(path)) return
+  loadingPaths.add(path)
+  loadFolderTree(path)
+    .catch(() => {})
+    .finally(() => loadingPaths.delete(path))
+}
+
+function toggleNode(dir: Entry): void {
+  const next = !isOpen(dir)
+  manualOpen.set(dir.path, next)
+  if (next) ensureLoaded(dir.path)
+}
+
+watch(
+  () => route.value.path,
+  () => {
+    for (const dir of children.value) {
+      if (isOpen(dir)) ensureLoaded(dir.path)
+    }
+  },
+  { immediate: true },
+)
+onMounted(() => ensureLoaded(props.path))
 </script>
 
 <template>
   <div class="folder-tree">
     <div v-for="dir in children" :key="dir.path" class="folder-tree-node">
-      <div class="folder-tree-row" :style="{ paddingLeft: depth * 14 + 6 + 'px' }">
+      <div
+        class="folder-tree-row"
+        :class="{ active: route.path === dir.path }"
+        :style="{ paddingLeft: depth * 13 + 6 + 'px' }"
+      >
         <button
           type="button"
           class="folder-tree-toggle"
-          :aria-expanded="expandedPaths.has(dir.path)"
+          :aria-expanded="isOpen(dir)"
           :aria-label="dir.name"
-          @click.stop="toggleNode(dir.path)"
+          @click.stop="toggleNode(dir)"
         >
-          <ChevronRight :size="13" :class="{ rotated: expandedPaths.has(dir.path) }" />
+          <ChevronRight :size="13" :class="{ rotated: isOpen(dir) }" />
         </button>
         <a
           class="folder-tree-link"
@@ -55,18 +67,24 @@ onMounted(() => {
           :title="dir.path"
           @click="emit('navigate')"
         >
-          <Folder :size="14" aria-hidden="true" class="tree-folder-icon" />
-          <span class="truncate">{{ dir.name }}</span>
+          <FolderOpen v-if="isOpen(dir)" :size="15" aria-hidden="true" class="tree-folder-icon" />
+          <Folder v-else :size="15" aria-hidden="true" class="tree-folder-icon" />
+          <span class="folder-tree-label">
+            <span class="truncate">{{ dir.name }}</span>
+            <small v-if="depth === 0 && bucketAccounts.get(dir.name)" class="truncate">
+              {{ bucketAccounts.get(dir.name) }}
+            </small>
+          </span>
         </a>
       </div>
       <FolderTree
-        v-if="expandedPaths.has(dir.path)"
+        v-if="isOpen(dir)"
         :path="dir.path"
         :depth="depth + 1"
         @navigate="emit('navigate')"
       />
     </div>
-    <p v-if="loading" class="folder-tree-loading">
+    <p v-for="p in [...loadingPaths].filter((p) => p === props.path)" :key="p" class="folder-tree-loading">
       <LoaderCircle :size="12" class="spin" aria-hidden="true" />
     </p>
   </div>

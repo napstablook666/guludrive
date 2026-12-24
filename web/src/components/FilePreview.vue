@@ -25,7 +25,6 @@ const emit = defineEmits<{ close: []; navigate: [index: number] }>()
 const shell = ref<HTMLElement>()
 const videoEl = ref<HTMLVideoElement>()
 const audioEl = ref<HTMLAudioElement>()
-const imageEl = ref<HTMLImageElement>()
 
 const loading = ref(true)
 const loadError = ref(false)
@@ -400,7 +399,6 @@ onBeforeUnmount(() => {
           <img
             v-if="kind === 'image'"
             :key="mediaKey"
-            ref="imageEl"
             :src="url"
             :alt="current.name"
             class="preview-image"

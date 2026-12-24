@@ -54,7 +54,7 @@ export function isPreviewable(entry: Pick<Entry, 'isDir' | 'name'>): boolean {
 // Avoid loading huge originals into grid thumbnails; videos stay poster-only
 // in grids so browsing folders never opens carrier streams by itself.
 export function canThumbnail(entry: Entry): boolean {
-  return !entry.isDir && previewKind(entry) === 'image' && entry.size > 0 && entry.size <= 25 * 1024 * 1024
+  return !entry.isDir && previewKind(entry) === 'image' && entry.size > 0 && entry.size <= 8 * 1024 * 1024
 }
 
 export function previewURL(entry: Pick<Entry, 'path'>): string {

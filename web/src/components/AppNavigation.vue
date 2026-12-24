@@ -1,75 +1,109 @@
 <script setup lang="ts">
-import { Container, Folder, HardDrive, Settings, Users } from '@lucide/vue'
+import { Globe, HardDrive, RefreshCw, Server, Settings, Users } from '@lucide/vue'
+import { ref } from 'vue'
+import { copyText } from '../lib/clipboard'
 import { t } from '../lib/i18n'
-import { joinPath } from '../lib/paths'
+import { notify, reportError } from '../state/feedback'
 import { route, routeURL } from '../state/navigation'
-import { buckets, bucketAccounts } from '../state/workspace'
+import { buckets, refreshBuckets } from '../state/workspace'
+import FolderTree from './FolderTree.vue'
 
-defineEmits<{ navigate: [] }>()
+const emit = defineEmits<{ navigate: [] }>()
+const refreshingBuckets = ref(false)
+
+async function reloadBuckets(): Promise<void> {
+  if (refreshingBuckets.value) return
+  refreshingBuckets.value = true
+  try {
+    await refreshBuckets()
+  } catch (error) {
+    reportError(error)
+  } finally {
+    refreshingBuckets.value = false
+  }
+}
+
+const origin = window.location.origin
+async function copyWebdav(): Promise<void> {
+  const value = origin + '/dav'
+  const copied = await copyText(value, undefined, { title: t('webdavAddress'), close: t('close') })
+  if (copied) notify('copied')
+}
 </script>
+
 <template>
   <div class="nav-content">
     <nav :aria-label="t('menu')" class="main-navigation">
       <a
         :href="routeURL('files')"
+        class="side-nav-item"
         :class="{ active: route.view === 'files' }"
         :aria-current="route.view === 'files' ? 'page' : undefined"
-        @click="$emit('navigate')"
+        @click="emit('navigate')"
       >
-        <HardDrive :size="21" aria-hidden="true" />
-        {{ t('files') }}
+        <HardDrive :size="18" aria-hidden="true" />
+        <span>{{ t('files') }}</span>
       </a>
       <a
         :href="routeURL('accounts')"
+        class="side-nav-item"
         :class="{ active: route.view === 'accounts' }"
         :aria-current="route.view === 'accounts' ? 'page' : undefined"
-        @click="$emit('navigate')"
+        @click="emit('navigate')"
       >
-        <Users :size="21" aria-hidden="true" />
-        {{ t('accounts') }}
+        <Users :size="18" aria-hidden="true" />
+        <span>{{ t('accounts') }}</span>
       </a>
       <a
         :href="routeURL('settings')"
+        class="side-nav-item"
         :class="{ active: route.view === 'settings' }"
         :aria-current="route.view === 'settings' ? 'page' : undefined"
-        @click="$emit('navigate')"
+        @click="emit('navigate')"
       >
-        <Settings :size="21" aria-hidden="true" />
-        {{ t('settings') }}
+        <Settings :size="18" aria-hidden="true" />
+        <span>{{ t('settings') }}</span>
       </a>
     </nav>
-    <div class="sidebar-divider"></div>
-    <div class="sidebar-section-label">
-      {{ t('buckets') }}
-      <span>{{ buckets.length }}</span>
+
+    <div class="sidebar-section-head">
+      <span class="sidebar-section-label">
+        {{ t('buckets') }}
+        <span class="bucket-count">{{ buckets.length }}</span>
+      </span>
+      <button
+        type="button"
+        class="icon-button tiny"
+        :class="{ spin: refreshingBuckets }"
+        :aria-label="t('refresh')"
+        :title="t('refresh')"
+        @click="reloadBuckets"
+      >
+        <RefreshCw :size="14" aria-hidden="true" />
+      </button>
     </div>
-    <nav class="bucket-navigation" :aria-label="t('buckets')">
+
+    <nav class="bucket-tree-nav" :aria-label="t('buckets')">
       <a
-        :href="routeURL('files')"
+        class="tree-root-link"
         :class="{ active: route.view === 'files' && route.path === '/' }"
-        :aria-current="route.view === 'files' && route.path === '/' ? 'page' : undefined"
-        @click="$emit('navigate')"
+        :href="routeURL('files', '/')"
+        @click="emit('navigate')"
       >
-        <Container :size="18" aria-hidden="true" />
-        <span class="bucket-label"><span>{{ t('root') }}</span></span>
+        <Server :size="16" aria-hidden="true" />
+        <span>{{ t('root') }}</span>
       </a>
-      <a
-        v-for="bucket in buckets"
-        :key="bucket.id"
-        :href="routeURL('files', joinPath('/', bucket.name))"
-        :class="{
-          active:
-            route.view === 'files' &&
-            (route.path === '/' + bucket.name || route.path.startsWith('/' + bucket.name + '/')),
-        }"
-        @click="$emit('navigate')"
-      >
-        <Folder :size="18" aria-hidden="true" />
-        <span class="bucket-label">
-          <span :title="bucket.name">{{ bucket.name }}</span>
-          <small :title="bucketAccounts.get(bucket.name)">{{ bucketAccounts.get(bucket.name) }}</small>
-        </span>
-      </a>
+      <FolderTree :path="'/'" :depth="0" @navigate="emit('navigate')" />
     </nav>
+
+    <div class="sidebar-webdav">
+      <div class="sidebar-webdav-row">
+        <Globe :size="15" aria-hidden="true" />
+        <span class="truncate">{{ origin }}/dav</span>
+      </div>
+      <button type="button" class="button text small-btn" @click="copyWebdav">
+        {{ t('copyField', { label: t('webdavAddress') }) }}
+      </button>
+    </div>
   </div>
 </template>
