@@ -1154,9 +1154,12 @@ func TestAtomicFailureCancellationAndNoReplay(t *testing.T) {
 		t.Fatal("uncertain upload replayed or canceled write published")
 	}
 	cas := writer(t, s, casOld.Path, "CAS!")
-	put(t, s, casOld.Path, "new!")
-	if _, err := cas.Commit(ctx); !errors.Is(err, core.ErrConflict) || get(t, s, casOld.Path) != "new!" {
-		t.Fatal("CAS replaced newer file", err)
+	// Model a concurrent namespace version change without bypassing the path guard.
+	if _, err := s.db.Exec("UPDATE entries SET version=version+1 WHERE id=?", casOld.ID); err != nil {
+		t.Fatal("advance namespace version", err)
+	}
+	if _, err := cas.Commit(ctx); !errors.Is(err, core.ErrConflict) || get(t, s, casOld.Path) != "base" {
+		t.Fatal("CAS replaced a newer namespace version", err)
 	}
 	emptySpool(t, s)
 }
