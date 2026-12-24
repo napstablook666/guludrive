@@ -27,7 +27,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.3'
-          cache-dependency-path: go.sum
+          cache-dependency-path: |
+            go.sum
+            ui/go.sum
+      - name: Source contracts (i18n, DOM hooks, CI embed guards)
+        run: npm --prefix web run check:source
       - name: Fetch licensed Web fonts
         run: bash scripts/fetch-fonts.sh
       - name: Typecheck and build Web assets
@@ -35,16 +39,14 @@ jobs:
           cd web
           npm ci
           npm run build
-      - name: Go vet
-        run: go vet ./...
-      - name: Go full test suite
-        env:
-          CGO_ENABLED: '1'
-        run: go test ./... -count=1
+      - name: Canonical Go and Worker checks (make check)
+        run: make check
       - name: Go race tests on DAV, store and photos paths
         env:
           CGO_ENABLED: '1'
         run: go test -race ./app ./internal/store ./internal/photos -count=1
+      - name: Test Android packager
+        run: python3 -m unittest discover -s android -p 'test_*.py'
       - name: Upload built Web dist for visual QA
         if: success()
         uses: actions/upload-artifact@v4
