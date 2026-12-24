@@ -1088,6 +1088,7 @@ func TestAtomicFailureCancellationAndNoReplay(t *testing.T) {
 	s, b := newTestStore(t)
 	ctx := context.Background()
 	old := put(t, s, "/bucket/file", "old!")
+	casOld := put(t, s, "/bucket/cas", "base")
 	w := writer(t, s, old.Path, "abcdefghijkl")
 	b.mu.Lock()
 	b.uploadErr = func(r core.UploadRequest) error {
@@ -1152,9 +1153,9 @@ func TestAtomicFailureCancellationAndNoReplay(t *testing.T) {
 	if len(b.uploads) != count || get(t, s, old.Path) != "old!" {
 		t.Fatal("uncertain upload replayed or canceled write published")
 	}
-	cas := writer(t, s, old.Path, "CAS!")
-	put(t, s, old.Path, "new!")
-	if _, err := cas.Commit(ctx); !errors.Is(err, core.ErrConflict) || get(t, s, old.Path) != "new!" {
+	cas := writer(t, s, casOld.Path, "CAS!")
+	put(t, s, casOld.Path, "new!")
+	if _, err := cas.Commit(ctx); !errors.Is(err, core.ErrConflict) || get(t, s, casOld.Path) != "new!" {
 		t.Fatal("CAS replaced newer file", err)
 	}
 	emptySpool(t, s)

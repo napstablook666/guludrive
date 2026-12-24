@@ -56,6 +56,7 @@ func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
 	response := httptest.NewRecorder()
 	completed := make(chan struct{})
 	request := httptest.NewRequest(http.MethodPut, "/dav/bucket/file", strings.NewReader("data"))
+	request.SetBasicAuth("admin", "test-password")
 	go func() {
 		server.davHandler().ServeHTTP(response, request)
 		close(completed)
@@ -95,6 +96,7 @@ func TestDAVPutQueuesCompleteBodyAfterRequestCancellation(t *testing.T) {
 	body := &cancelAfterReadBody{Reader: bytes.NewReader([]byte("complete body")), cancel: cancel}
 	request := httptest.NewRequest(http.MethodPut, "/dav/bucket/file", body).WithContext(ctx)
 	request.ContentLength = int64(body.Len())
+	request.SetBasicAuth("admin", "test-password")
 	response := httptest.NewRecorder()
 	server.davHandler().ServeHTTP(response, request)
 	if response.Code != http.StatusCreated || response.Header().Get("Upload-Job") != "/api/uploads/upload-test" {
