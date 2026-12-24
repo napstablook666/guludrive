@@ -21,7 +21,7 @@ jobs:
       GOTOOLCHAIN: go1.27.3
       GOWORK: off
       CGO_ENABLED: '0'
-      GULUDRIVE_BASELINE_RAW: baseline-results/random-read.csv
+      GULUDRIVE_BASELINE_RAW: ${{ github.workspace }}/baseline-results/random-read.csv
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
