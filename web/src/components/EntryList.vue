@@ -138,6 +138,7 @@ function emitMenu(entry: Entry, event: MouseEvent): void {
       <li v-for="entry in entries" :key="entry.id">
         <div
           class="entry-row fm-row"
+          data-entry-item
           :class="{ selected: selected.has(entry.path), dir: entry.isDir }"
           role="button"
           tabindex="0"
@@ -223,6 +224,7 @@ function emitMenu(entry: Entry, event: MouseEvent): void {
     <li v-for="entry in entries" :key="entry.id">
       <div
         class="fm-card"
+        data-entry-item
         :class="{ selected: selected.has(entry.path) }"
         role="button"
         tabindex="0"

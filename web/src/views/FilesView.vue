@@ -471,7 +471,7 @@ function onContextMenu(entry: Entry, event: MouseEvent): void {
 
 function onBackgroundContextMenu(event: MouseEvent): void {
   const target = event.target as HTMLElement | null
-  if (target?.closest('.context-menu, .browser-toolbar, .browser-actions-bar, .selection-bar, input, select, .details-panel, .fm-row, .fm-card')) {
+  if (target?.closest('[data-entry-item], .context-menu, .browser-toolbar, .browser-actions-bar, .selection-bar, input, select, .details-panel')) {
     return
   }
   event.preventDefault()
@@ -480,7 +480,7 @@ function onBackgroundContextMenu(event: MouseEvent): void {
 
 function onCardBackgroundClick(event: MouseEvent): void {
   const target = event.target as HTMLElement | null
-  if (target && target.closest('.fm-row, .fm-card, .fm-table-head, .fm-empty, .error-banner')) return
+  if (target && target.closest('[data-entry-item], .fm-table-head, .fm-empty, .error-banner')) return
   if (selected.value.size) clearSelection()
 }
 
