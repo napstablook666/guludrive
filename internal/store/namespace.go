@@ -139,16 +139,16 @@ func (s *Store) Remove(ctx context.Context, p string) error {
 		return e
 	}
 	defer done()
-	n, e := lookup(ctx, s.db, p)
+	blocked, e := s.hasUnpublishedWrite(ctx, p)
 	if e != nil {
 		return e
 	}
-	var hasUpload bool
-	if e = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs j JOIN upload_sessions u ON u.job=j.id WHERE j.path=? OR substr(j.path,1,length(?)+1)=?||'/')`, p, p, p).Scan(&hasUpload); e != nil {
-		return e
-	}
-	if hasUpload {
+	if blocked {
 		return core.ErrConflict
+	}
+	n, e := lookup(ctx, s.db, p)
+	if e != nil {
+		return e
 	}
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
@@ -218,6 +218,15 @@ func (s *Store) transfer(ctx context.Context, src, dst string, overwrite, recurs
 	}
 	defer done()
 	source, e := lookup(ctx, s.db, src)
+	for _, targetPath := range []string{src, dst} {
+		blocked, checkErr := s.hasUnpublishedWrite(ctx, targetPath)
+		if checkErr != nil {
+			return core.Entry{}, checkErr
+		}
+		if blocked {
+			return core.Entry{}, core.ErrConflict
+		}
+	}
 	if e != nil {
 		return core.Entry{}, e
 	}

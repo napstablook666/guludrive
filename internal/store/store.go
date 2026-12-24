@@ -60,6 +60,7 @@ type Store struct {
 var _ core.FileSystem = (*Store)(nil)
 var _ core.UploadSessionStore = (*Store)(nil)
 
+var _ core.QueuedWriteFileSystem = (*Store)(nil)
 // Open recovers durable commit intents before admitting callers, then starts
 // one cleanup worker. The owner must already hold the DataDir instance lock
 // and keep the borrowed database open until after Store.Close returns.
@@ -191,6 +192,7 @@ func (s *Store) Close() error {
 		}
 		w.mu.Unlock()
 	}
+	for _, r := range handles {
 		err = errors.Join(err, r.Close())
 	}
 	s.stateMu.Lock()

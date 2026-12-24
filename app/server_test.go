@@ -39,7 +39,7 @@ import (
 	"guludrive/internal/webui"
 )
 
-func TestDAVPutResponseDoesNotWaitForBackendCommit(t *testing.T) {
+func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
 	filesystem := &queuedSmokeFS{
 		smokeFS: &smokeFS{files: map[string]smokeFile{
 			"/":       {entry: core.Entry{ID: 1, Path: "/", IsDir: true}},
@@ -60,15 +60,37 @@ func TestDAVPutResponseDoesNotWaitForBackendCommit(t *testing.T) {
 	select {
 	case <-filesystem.entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("DAV PUT did not reach the backend commit")
+		t.Fatal("DAV PUT did not reach the queued commit")
 	}
 	select {
 	case <-completed:
 	case <-time.After(250 * time.Millisecond):
-		t.Fatal("DAV PUT response waited for the backend commit")
+		t.Fatal("DAV PUT response did not return after queueing")
 	}
 	if response.Code != http.StatusCreated || response.Header().Get("Upload-Job") != "/api/uploads/upload-test" || response.Header().Get("ETag") != "" {
 		t.Fatalf("DAV PUT response: status=%d headers=%v", response.Code, response.Header())
+	}
+}
+
+func TestDAVPutQueuesCompleteBodyAfterRequestCancellation(t *testing.T) {
+	base := &queuedSmokeFS{
+		smokeFS: &smokeFS{files: map[string]smokeFile{
+			"/":       {entry: core.Entry{ID: 1, Path: "/", IsDir: true}},
+			"/bucket": {entry: core.Entry{ID: 2, Path: "/bucket", Name: "bucket", IsDir: true}},
+		}, nextID: 3},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	server := &Server{fs: &durableQueuedSmokeFS{queuedSmokeFS: base}, maxFile: 64}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := &cancelAfterReadBody{Reader: bytes.NewReader([]byte("complete body")), cancel: cancel}
+	request := httptest.NewRequest(http.MethodPut, "/dav/bucket/file", body).WithContext(ctx)
+	request.ContentLength = int64(body.Len())
+	response := httptest.NewRecorder()
+	server.davHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusCreated || response.Header().Get("Upload-Job") != "/api/uploads/upload-test" {
+		t.Fatalf("completed body was not durably queued: status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
 	}
 }
 
@@ -2154,6 +2176,32 @@ func (w *queuedSmokeWrite) CommitAsync(context.Context) (core.Entry, string, err
 	base := w.WriteSession.(*smokeWrite)
 	return core.Entry{Path: base.path, Name: path.Base(base.path), Size: int64(base.Len()), ModTime: time.Now(), ContentType: base.opts.ContentType}, "upload-test", nil
 }
+
+type durableQueuedSmokeFS struct{ *queuedSmokeFS }
+
+func (f *durableQueuedSmokeFS) BeginQueuedWrite(ctx context.Context, p string, opts core.WriteOptions) (core.QueuedWriteSession, error) {
+	w, err := f.queuedSmokeFS.BeginWrite(ctx, p, opts)
+	if err != nil {
+		return nil, err
+	}
+	return w.(core.QueuedWriteSession), nil
+}
+
+type cancelAfterReadBody struct {
+	*bytes.Reader
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *cancelAfterReadBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if n > 0 && b.Len() == 0 {
+		b.once.Do(b.cancel)
+	}
+	return n, err
+}
+
+func (*cancelAfterReadBody) Close() error { return nil }
 
 type smokeAccounts struct{}
 

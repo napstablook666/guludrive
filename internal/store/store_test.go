@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,6 +81,53 @@ func (fakePacker) Inspect(path string) (core.Carrier, error) {
 	return core.Carrier{Path: path, Format: "test-bmp-v1", Size: int64(len(b)), PayloadOffset: 8, PayloadSize: int64(n)}, nil
 }
 
+
+type slowPlanPacker struct {
+	fakePacker
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *slowPlanPacker) Plan(size int64, policy core.UploadPolicy) ([]core.PartPlan, error) {
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	return p.fakePacker.Plan(size, policy)
+}
+type slowPackPacker struct {
+	fakePacker
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *slowPackPacker) PackPart(ctx context.Context, src, dst string, plan core.PartPlan) (core.Carrier, error) {
+	p.once.Do(func() { close(p.started) })
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+		return core.Carrier{}, ctx.Err()
+	}
+	return p.fakePacker.PackPart(ctx, src, dst, plan)
+}
+
+
+type flakyPacker struct {
+	fakePacker
+	mu       sync.Mutex
+	failures int
+}
+
+func (p *flakyPacker) PackPart(ctx context.Context, src, dst string, plan core.PartPlan) (core.Carrier, error) {
+	p.mu.Lock()
+	if p.failures > 0 {
+		p.failures--
+		p.mu.Unlock()
+		return core.Carrier{}, errors.New("temporary packer failure")
+	}
+	p.mu.Unlock()
+	return p.fakePacker.PackPart(ctx, src, dst, plan)
+}
 type fakeAccounts struct{ selected string }
 
 func (a *fakeAccounts) Accounts(ctx context.Context) ([]core.Account, error) {
@@ -234,8 +282,13 @@ func newTestStore(t *testing.T) (*Store, *fakeBackend) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	return newTestStoreWithPacker(t, db, dir, &fakePacker{})
+}
+
+func newTestStoreWithPacker(t *testing.T, db *sql.DB, dir string, packer core.Packer) (*Store, *fakeBackend) {
+	t.Helper()
 	b := &fakeBackend{data: map[string][]byte{}, trashErr: map[string]error{}}
-	s, err := Open(context.Background(), Config{DB: db, DataDir: dir, Backend: b, Accounts: &fakeAccounts{}, Packer: fakePacker{}, UploadPolicy: policy})
+	s, err := Open(context.Background(), Config{DB: db, DataDir: dir, Backend: b, Accounts: &fakeAccounts{}, Packer: packer, UploadPolicy: policy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +297,18 @@ func newTestStore(t *testing.T) (*Store, *fakeBackend) {
 		t.Fatal(err)
 	}
 	return s, b
+}
+
+
+func newTestStoreUsingPacker(t *testing.T, packer core.Packer) (*Store, *fakeBackend) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := database.Open(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return newTestStoreWithPacker(t, db, dir, packer)
 }
 func writer(t *testing.T, s *Store, p, data string) core.WriteSession {
 	t.Helper()
@@ -350,6 +415,109 @@ func TestCommitAsyncReturnsBeforeBackendPublication(t *testing.T) {
 	}
 }
 
+
+func TestCommitAsyncReturnsBeforePackingPlan(t *testing.T) {
+	packer := &slowPlanPacker{started: make(chan struct{}), release: make(chan struct{})}
+	s, _ := newTestStoreUsingPacker(t, packer)
+	w := writer(t, s, "/bucket/slow-plan.bin", "large payload")
+	queued := w.(core.QueuedWriteSession)
+	type result struct {
+		id  string
+		err error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		_, id, err := queued.CommitAsync(context.Background())
+		resultCh <- result{id: id, err: err}
+	}()
+	select {
+	case <-packer.started:
+	case <-time.After(2 * time.Second):
+		close(packer.release)
+		t.Fatal("worker did not start upload planning")
+	}
+	var id string
+	select {
+	case result := <-resultCh:
+		id = result.id
+		if result.err != nil || !validUploadID(id) {
+			close(packer.release)
+			t.Fatal("queue before packing", id, result.err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		close(packer.release)
+		t.Fatal("CommitAsync waited for the packer plan")
+	}
+	close(packer.release)
+	waitForUploadState(t, s, id, "published")
+}
+
+func TestCommitAsyncReturnsBeforeCarrierPacking(t *testing.T) {
+	packer := &slowPackPacker{started: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(packer.release) }) }
+	defer release()
+	s, _ := newTestStoreUsingPacker(t, packer)
+	w := writer(t, s, "/bucket/slow-pack.bin", "carrier payload")
+	resultCh := make(chan string, 1)
+	go func() {
+		_, id, err := w.(core.QueuedWriteSession).CommitAsync(context.Background())
+		if err != nil {
+			resultCh <- "error: " + err.Error()
+			return
+		}
+		resultCh <- id
+	}()
+	select {
+	case <-packer.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not start carrier packing")
+	}
+	var id string
+	select {
+	case id = <-resultCh:
+		if !validUploadID(id) {
+			t.Fatal("queue before packing", id)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("CommitAsync waited for carrier packing")
+	}
+	release()
+	waitForUploadState(t, s, id, "published")
+}
+
+func TestWorkerRetriesSafePackingFailure(t *testing.T) {
+	packer := &flakyPacker{failures: 1}
+	s, _ := newTestStoreUsingPacker(t, packer)
+	w := writer(t, s, "/bucket/retry-pack.bin", "retry payload")
+	_, id, err := w.(core.QueuedWriteSession).CommitAsync(context.Background())
+	if err != nil || !validUploadID(id) {
+		t.Fatal("queue upload", id, err)
+	}
+	waitForUploadState(t, s, id, "published")
+}
+
+func TestWorkerDoesNotRetryUncertainMutation(t *testing.T) {
+	s, backend := newTestStore(t)
+	var attempts atomic.Int64
+	backend.mu.Lock()
+	backend.uploadErr = func(core.UploadRequest) error {
+		attempts.Add(1)
+		return core.ErrUncertain
+	}
+	backend.mu.Unlock()
+	w := writer(t, s, "/bucket/uncertain-once.bin", "uncertain payload")
+	_, id, err := w.(core.QueuedWriteSession).CommitAsync(context.Background())
+	if err != nil {
+		t.Fatal("queue uncertain upload", err)
+	}
+	waitForUploadState(t, s, id, "uncertain")
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("uncertain mutation attempted %d times", got)
+	}
+}
+
+
 func TestResumableUploadSurvivesStoreRestart(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
@@ -382,6 +550,172 @@ func TestResumableUploadSurvivesStoreRestart(t *testing.T) {
 	if got := get(t, s, "/bucket/resumed.bin"); got != "abcdef" {
 		t.Fatalf("resumed payload %q", got)
 	}
+}
+func TestPrematureCompletePreservesResumableSession(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	task, err := s.BeginUpload(ctx, "/bucket/premature.bin", core.WriteOptions{ExpectedLength: 4})
+	if err != nil {
+		t.Fatal("begin upload", err)
+	}
+	task, err = s.AppendUpload(ctx, task.ID, 0, 2, strings.NewReader("ab"))
+	if err != nil || task.Offset != 2 {
+		t.Fatal("append first chunk", task, err)
+	}
+	if _, err = s.CompleteUpload(ctx, task.ID); !errors.Is(err, core.ErrPrecondition) {
+		t.Fatal("incomplete completion", err)
+	}
+	task, err = s.GetUpload(ctx, task.ID)
+	if err != nil || task.State != "receiving" || task.Offset != 2 {
+		t.Fatal("session lost after incomplete completion", task, err)
+	}
+	task, err = s.AppendUpload(ctx, task.ID, task.Offset, 2, strings.NewReader("cd"))
+	if err != nil || task.Offset != 4 {
+		t.Fatal("resume after incomplete completion", task, err)
+	}
+	if _, err = s.CompleteUpload(ctx, task.ID); err != nil {
+		t.Fatal("complete resumed upload", err)
+	}
+	waitForUploadState(t, s, task.ID, "published")
+	if got := get(t, s, "/bucket/premature.bin"); got != "abcd" {
+		t.Fatalf("resumed payload %q", got)
+	}
+}
+
+func TestUnpublishedWriteProtectsDeleteAndReplace(t *testing.T) {
+	s, _ := newTestStore(t)
+	put(t, s, "/bucket/queued.bin", "old")
+	put(t, s, "/bucket/source.bin", "source")
+	id, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixNano()
+	if _, err = s.db.Exec(`INSERT INTO jobs(id,kind,path,state,created,updated,spool) VALUES(?,'write','/bucket/queued.bin','queued',?,?,?)`, id, now, now, filepath.Join(s.cfg.DataDir, "temp", id+".raw")); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Remove(context.Background(), "/bucket/queued.bin"); !errors.Is(err, core.ErrConflict) {
+		t.Fatal("unpublished write path was deleted", err)
+	}
+	if _, err = s.Copy(context.Background(), "/bucket/source.bin", "/bucket/queued.bin", true, false); !errors.Is(err, core.ErrConflict) {
+		t.Fatal("unpublished write path was replaced", err)
+	}
+}
+
+func TestTerminalWriteJobsDoNotBlockPathReuse(t *testing.T) {
+	s, _ := newTestStore(t)
+	insertJob := func(p, state string) {
+		t.Helper()
+		id, err := newID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UnixNano()
+		if _, err = s.db.Exec(`INSERT INTO jobs(id,kind,path,state,created,updated,spool) VALUES(?,'write',?,?,?,?,?)`, id, p, state, now, now, filepath.Join(s.cfg.DataDir, "temp", id+".raw")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	put(t, s, "/bucket/retry.bin", "old")
+	insertJob("/bucket/retry.bin", "failed")
+	put(t, s, "/bucket/retry.bin", "retried")
+	if got := get(t, s, "/bucket/retry.bin"); got != "retried" {
+		t.Fatalf("failed job blocked replacement: got %q", got)
+	}
+
+	put(t, s, "/bucket/delete.bin", "old")
+	insertJob("/bucket/delete.bin", "conflict")
+	if err := s.Remove(context.Background(), "/bucket/delete.bin"); err != nil {
+		t.Fatalf("conflict job blocked delete: %v", err)
+	}
+
+	put(t, s, "/bucket/source.bin", "copy")
+	insertJob("/bucket/copy.bin", "failed")
+	if _, err := s.Copy(context.Background(), "/bucket/source.bin", "/bucket/copy.bin", true, false); err != nil {
+		t.Fatalf("failed job blocked copy: %v", err)
+	}
+
+	put(t, s, "/bucket/move-source.bin", "move")
+	insertJob("/bucket/move.bin", "conflict")
+	if _, err := s.Move(context.Background(), "/bucket/move-source.bin", "/bucket/move.bin", true); err != nil {
+		t.Fatalf("conflict job blocked move: %v", err)
+	}
+
+	insertJob("/bucket/uncertain.bin", "uncertain")
+	if _, err := s.BeginWrite(context.Background(), "/bucket/uncertain.bin", core.WriteOptions{ExpectedLength: -1}); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("uncertain job did not protect path from replacement: %v", err)
+	}
+	if err := s.Remove(context.Background(), "/bucket/uncertain.bin"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("uncertain job did not protect path from delete: %v", err)
+	}
+}
+
+func TestCompleteAndDeleteRaceIsSerialized(t *testing.T) {
+	s, _ := newTestStore(t)
+	put(t, s, "/bucket/race.bin", "old")
+	old, err := s.Stat(context.Background(), "/bucket/race.bin")
+	if err != nil {
+		t.Fatal("stat existing file", err)
+	}
+	task, err := s.BeginUpload(context.Background(), "/bucket/race.bin", core.WriteOptions{
+		ExpectedLength: 4,
+		ExpectedID:     &old.ID,
+		ExpectedVersion: &old.Version,
+	})
+	if err != nil {
+		t.Fatal("begin upload", err)
+	}
+	if _, err = s.AppendUpload(context.Background(), task.ID, 0, 4, strings.NewReader("new!")); err != nil {
+		t.Fatal("append upload", err)
+	}
+	start := make(chan struct{})
+	completeErr := make(chan error, 1)
+	removeErr := make(chan error, 1)
+	go func() {
+		<-start
+		_, completeErrValue := s.CompleteUpload(context.Background(), task.ID)
+		completeErr <- completeErrValue
+	}()
+	go func() {
+		<-start
+		removeErr <- s.Remove(context.Background(), "/bucket/race.bin")
+	}()
+	close(start)
+	if err = <-completeErr; err != nil {
+		t.Fatal("complete upload during delete race", err)
+	}
+	deleteResult := <-removeErr
+	if deleteResult != nil && !errors.Is(deleteResult, core.ErrConflict) {
+		t.Fatal("delete failed during upload race", deleteResult)
+	}
+	waitForUploadState(t, s, task.ID, "published")
+	entry, statErr := s.Stat(context.Background(), "/bucket/race.bin")
+	if deleteResult == nil {
+		if !errors.Is(statErr, core.ErrNotFound) {
+			t.Fatalf("deleted upload path remains: entry=%+v err=%v", entry, statErr)
+		}
+	} else if statErr != nil || get(t, s, "/bucket/race.bin") != "new!" {
+		t.Fatalf("conflicted delete lost published file: entry=%+v err=%v", entry, statErr)
+	}
+}
+
+func TestCommitAsyncDetachesAfterCompleteInput(t *testing.T) {
+	s, _ := newTestStore(t)
+	requestCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := s.BeginQueuedWrite(requestCtx, "/bucket/disconnected.bin", core.WriteOptions{ExpectedLength: int64(len("complete body"))})
+	if err != nil {
+		t.Fatal("begin write", err)
+	}
+	if _, err = io.WriteString(w, "complete body"); err != nil {
+		t.Fatal("write complete body", err)
+	}
+	cancel()
+	_, id, err := w.CommitAsync(requestCtx)
+	if err != nil || !validUploadID(id) {
+		t.Fatal("request cancellation discarded complete durable input", id, err)
+	}
+	waitForUploadState(t, s, id, "published")
 }
 
 func TestExpiredUploadCannotComplete(t *testing.T) {

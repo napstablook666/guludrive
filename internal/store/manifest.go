@@ -47,6 +47,9 @@ func validateManifest(m core.PartsManifest, account string, confirmed bool) erro
 	if m.Version != 1 || m.LogicalSize < 0 || !validPolicy(m.Policy) || !validReference(account) || len(m.Parts) == 0 {
 		return core.ErrInvalid
 	}
+	if m.Pending && confirmed {
+		return core.ErrInvalid
+	}
 	var offset int64
 	for i, p := range m.Parts {
 		q := p.Plan

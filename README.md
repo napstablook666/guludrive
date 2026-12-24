@@ -38,7 +38,7 @@
 
 WebDAV `PUT` 会在完整请求体安全写入本地后返回，并在后台完成载体处理与 Google Photos 提交。响应中的 `Upload-Job` 可用于查询任务；任务发布前，文件还不会出现在目录或读取接口中。
 
-AutoSync 和 Air Explorer 继续使用原来的 `/dav` 地址与标准 `PUT`。连接在请求体接收完前中断时，标准 `PUT` 需要从头重试；支持分块客户端可改用带持久化偏移的 `/api/uploads` 会话。接口、迁移和状态语义见 [docs/webdav-upload.md](docs/webdav-upload.md)。旧数据库会在下次启动时自动迁移，现有 WebDAV、Android ZIP 与其他 API 数据保持不变。
+AutoSync 和 Air Explorer 继续使用原来的 `/dav` 地址与标准 `PUT`。请求体接收完前断线时，标准 `PUT` 需从头重试；若完整请求已入队但响应丢失，任务仍会继续，同路径重发会在任务完成前冲突；`failed`/`conflict` 终态后可重试，`uncertain` 仍锁定路径并须先核查远端。普通客户端只有拿到 `Upload-Job` 才能查询对应任务；支持分块客户端可改用带持久化偏移的 `/api/uploads` 会话。接口、迁移和状态语义见 [docs/webdav-upload.md](docs/webdav-upload.md)。
 
 ## 下载
 

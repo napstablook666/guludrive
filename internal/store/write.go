@@ -43,10 +43,18 @@ func newID() (string, error) {
 }
 
 func (s *Store) BeginWrite(ctx context.Context, p string, opts core.WriteOptions) (core.WriteSession, error) {
-	return s.beginWrite(ctx, p, opts, false)
+	return s.beginWrite(ctx, p, opts, false, false)
 }
 
-func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions, resumable bool) (core.WriteSession, error) {
+func (s *Store) BeginQueuedWrite(ctx context.Context, p string, opts core.WriteOptions) (core.QueuedWriteSession, error) {
+	w, err := s.beginWrite(ctx, p, opts, false, true)
+	if err != nil {
+		return nil, err
+	}
+	return w.(core.QueuedWriteSession), nil
+}
+
+func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions, resumable, durable bool) (core.WriteSession, error) {
 	p, e := core.NormalizePath(p)
 	if e != nil {
 		return nil, e
@@ -54,15 +62,22 @@ func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions
 	if p == "/" || path.Dir(p) == "/" || opts.ExpectedLength < -1 || opts.ExpectedLength > s.cfg.MaxFileSize {
 		return nil, core.ErrInvalid
 	}
-	request := ctx
-	if resumable {
-		request = s.ctx
+	sessionBase := ctx
+	if resumable || durable {
+		sessionBase = s.ctx
 	}
 	ctx, done, e := s.mutation(ctx)
 	if e != nil {
 		return nil, e
 	}
 	defer done()
+	blocked, e := s.hasUnpublishedWrite(ctx, p)
+	if e != nil {
+		return nil, e
+	}
+	if blocked {
+		return nil, core.ErrConflict
+	}
 	parent, e := lookup(ctx, s.db, path.Dir(p))
 	if e != nil {
 		return nil, e
@@ -153,7 +168,7 @@ func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions
 		os.Remove(spool)
 		return nil, e
 	}
-	c, cancel := context.WithCancel(request)
+	c, cancel := context.WithCancel(sessionBase)
 	w := &writeSession{s: s, id: id, p: p, bucketID: bucket.ID, f: f, opts: opts, ctx: c, cancel: cancel, resumable: resumable}
 	s.stateMu.Lock()
 	if e = ctx.Err(); e != nil || s.closed {
@@ -166,7 +181,7 @@ func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions
 	}
 	s.sessions[w] = struct{}{}
 	s.stateMu.Unlock()
-	if !resumable {
+	if !resumable && !durable {
 		context.AfterFunc(c, func() { _ = w.Abort() })
 	}
 	return w, nil
@@ -260,7 +275,11 @@ func (w *writeSession) CommitAsync(ctx context.Context) (core.Entry, string, err
 
 func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entry, string, error) {
 	s := w.s
-	c, done, e := s.start(ctx)
+	operationCtx := ctx
+	if asynchronous {
+		operationCtx = s.ctx
+	}
+	c, done, e := s.start(operationCtx)
 	if e != nil {
 		w.Abort()
 		return core.Entry{}, "", e
@@ -271,13 +290,17 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 	if w.done {
 		return core.Entry{}, "", w.finishedError()
 	}
-	// Combine request, session and store cancellation without any state lock.
+
 	c, cancel := context.WithCancel(c)
-	stop := context.AfterFunc(w.ctx, cancel)
-	defer func() { stop(); cancel(); w.cancel() }()
+	if asynchronous {
+		defer cancel()
+	} else {
+		stop := context.AfterFunc(w.ctx, cancel)
+		defer func() { stop(); cancel(); w.cancel() }()
+	}
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
-	if e = c.Err(); e == nil {
+	if e = c.Err(); e == nil && !asynchronous {
 		e = w.ctx.Err()
 	}
 	if e != nil {
@@ -303,34 +326,7 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 		w.abortLocked()
 		return core.Entry{}, "", e
 	}
-	policy, e := s.cfg.UploadPolicy(c)
-	if e != nil || !validPolicy(policy) {
-		w.abortLocked()
-		if e == nil {
-			e = core.ErrInvalid
-		}
-		return core.Entry{}, "", safeError(e, "upload policy")
-	}
-	plans, e := s.cfg.Packer.Plan(w.count, policy)
-	manifest := core.PartsManifest{Version: 1, LogicalSize: w.count, Policy: policy, Parts: make([]core.ObjectPart, len(plans))}
-	for i, plan := range plans {
-		manifest.Parts[i] = core.ObjectPart{Plan: plan, UploadState: "queued"}
-	}
-	if e == nil {
-		e = validateManifest(manifest, bucket.Album.AccountID, false)
-	}
-	if e == nil {
-		e = c.Err()
-	}
-	if e != nil {
-		w.abortLocked()
-		return core.Entry{}, "", safeError(e, "plan upload")
-	}
-	raw, e := manifestJSON(manifest)
-	if e != nil {
-		w.abortLocked()
-		return core.Entry{}, "", e
-	}
+
 	tx, e := s.db.BeginTx(c, nil)
 	if e == nil {
 		defer tx.Rollback()
@@ -338,17 +334,36 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 		if err != nil {
 			e = err
 		} else {
-			var res sql.Result
-			res, e = tx.ExecContext(c, "INSERT INTO objects(account,remote,dedup,sha1,size,format,off,length,unused_at,state,parts) VALUES(?,?,'','',?,'parts-v1',0,?,0,'staging',?)", j.album.AccountID, "group:"+w.id, w.count, w.count, raw)
-			if e == nil {
-				var oid int64
-				oid, e = res.LastInsertId()
-				if e == nil {
-					_, e = tx.ExecContext(c, "UPDATE jobs SET object=?,state='sealed',length=?,updated=? WHERE id=? AND state='receiving'", oid, w.count, time.Now().UnixNano(), w.id)
+			// A queued manifest is deliberately small. The worker snapshots the
+			// current policy and creates the real part plan after this receipt commits.
+			placeholder := core.PartsManifest{
+				Version: 1,
+				LogicalSize: w.count,
+				Policy: core.UploadPolicy{Format: "bmp", PartSize: max(int64(1), w.count)},
+				Parts: []core.ObjectPart{{
+					Plan: core.PartPlan{Index: 0, Offset: 0, Length: w.count, Kind: "bmp", Budget: max(int64(1), w.count)},
+					UploadState: "queued",
+				}},
+				Pending: true,
+			}
+			raw, manifestErr := manifestJSON(placeholder)
+			if manifestErr != nil {
+				e = manifestErr
+			} else {
+				res, insertErr := tx.ExecContext(c, "INSERT INTO objects(account,remote,dedup,sha1,size,format,off,length,unused_at,state,parts) VALUES(?,?,'','',?,'parts-v1',0,?,0,'staging',?)", j.album.AccountID, "group:"+w.id, w.count, w.count, raw)
+				if insertErr != nil {
+					e = insertErr
+				} else {
+					oid, idErr := res.LastInsertId()
+					if idErr != nil {
+						e = idErr
+					} else {
+						_, e = tx.ExecContext(c, "UPDATE jobs SET object=?,state='sealed',length=?,updated=? WHERE id=? AND state='receiving'", oid, w.count, time.Now().UnixNano(), w.id)
+					}
 				}
-				if e == nil {
-					_, e = tx.ExecContext(c, "DELETE FROM upload_sessions WHERE job=?", w.id)
-				}
+			}
+			if e == nil && w.resumable {
+				_, e = tx.ExecContext(c, "DELETE FROM upload_sessions WHERE job=?", w.id)
 			}
 		}
 		if e == nil {
@@ -359,7 +374,8 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 		w.abortLocked()
 		return core.Entry{}, "", e
 	}
-	// The manifest and immutable policy are durable before any carrier work.
+	// The raw spool, placeholder manifest and sealed job are durable before any
+	// carrier packing or remote mutation.
 	w.done = true
 	defer w.detach()
 	if asynchronous {
@@ -446,6 +462,39 @@ func (s *Store) finish(ctx context.Context, id string) (core.Entry, error) {
 	o, err := s.object(ctx, j.object.Int64)
 	if err != nil {
 		return core.Entry{}, err
+	}
+	if o.manifest.Pending {
+		policy, planErr := s.cfg.UploadPolicy(ctx)
+		if planErr != nil || !validPolicy(policy) {
+			if planErr == nil {
+				planErr = core.ErrInvalid
+			}
+			return core.Entry{}, safeError(planErr, "upload policy")
+		}
+		plans, planErr := s.cfg.Packer.Plan(o.manifest.LogicalSize, policy)
+		manifest := core.PartsManifest{Version: 1, LogicalSize: o.manifest.LogicalSize, Policy: policy, Parts: make([]core.ObjectPart, len(plans))}
+		for i, plan := range plans {
+			manifest.Parts[i] = core.ObjectPart{Plan: plan, UploadState: "queued"}
+		}
+		if planErr == nil {
+			planErr = validateManifest(manifest, o.account, false)
+		}
+		if planErr != nil {
+			return core.Entry{}, safeError(planErr, "plan upload")
+		}
+		o.manifest = manifest
+		tx, txErr := s.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return core.Entry{}, txErr
+		}
+		if txErr = saveManifest(ctx, tx, o); txErr == nil {
+			txErr = tx.Commit()
+		} else {
+			_ = tx.Rollback()
+		}
+		if txErr != nil {
+			return core.Entry{}, txErr
+		}
 	}
 	if o.account != j.album.AccountID || o.manifest.LogicalSize != j.carrier.PayloadSize || o.manifest.LogicalSize > s.cfg.MaxFileSize || (o.state != "staging" && o.state != "live") {
 		return core.Entry{}, core.ErrInvalid

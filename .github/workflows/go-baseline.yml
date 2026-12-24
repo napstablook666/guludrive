@@ -51,7 +51,7 @@ jobs:
       - name: Go protocol and edge-case contract
         run: |
           go test ./internal/database -count=1
-          go test ./app ./internal/store -count=1 -run 'Test(SessionAndBasicDAV|GoDAVBaselineEdgeCases|.*Cancel.*|.*Range.*|.*Upload.*|.*Move.*|.*DAVPut.*|.*CommitAsync.*)'
+          go test ./app ./internal/store -count=1 -run 'Test(SessionAndBasicDAV|GoDAVBaselineEdgeCases|.*Cancel.*|.*Range.*|.*Upload.*|.*Move.*|.*DAVPut.*|.*CommitAsync.*|.*Worker.*|.*UnpublishedWrite.*|.*TerminalWriteJobs.*|.*CompleteAndDelete.*|.*PrematureComplete.*)'
       - name: Go WebDAV baseline
         shell: bash
         env:

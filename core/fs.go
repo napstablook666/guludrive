@@ -62,6 +62,12 @@ type QueuedWriteSession interface {
 	CommitAsync(ctx context.Context) (Entry, string, error)
 }
 
+// QueuedWriteFileSystem starts a request-bound receive session whose durable
+// commit can outlive the request after the complete body has been received.
+type QueuedWriteFileSystem interface {
+	BeginQueuedWrite(ctx context.Context, path string, options WriteOptions) (QueuedWriteSession, error)
+}
+
 const MaxUploadChunkSize int64 = 8 << 20
 
 // UploadSessionStore supports opt-in offset-based resumable uploads. Each

@@ -2,11 +2,18 @@
 
 ## Existing WebDAV clients keep using `PUT`
 
+
 AutoSync and Air Explorer can keep their current `/dav` mount and normal WebDAV `PUT` requests. The server reads the complete request body, syncs it to the private spool, records a durable job, and then returns the usual successful `PUT` response while carrier work and Google Photos submission continue in the background. The response includes `Upload-Job: /api/uploads/<id>` for clients that want to follow that job.
 
-A successful `PUT` now means **the full input is durably queued**. The file does not appear in `PROPFIND`, `GET`, or `HEAD` until remote publication succeeds. A connection lost before the full request body is accepted still requires a standard WebDAV client to retry the whole `PUT`; byte-offset resume is available through the upload-session API below.
+If the connection drops after the job is durable but before the response reaches the client, that job still runs. A repeated `PUT` to the same path conflicts until the job finishes; a standard WebDAV client can query the job only if it received the `Upload-Job` value, because the API has no path-based lookup.
 
+A successful `PUT` now means **the full input is durably queued**. The file does not appear in `PROPFIND`, `GET`, or `HEAD` until remote publication succeeds. The existing standard WebDAV request shape stays unchanged: a PUT is accepted as one complete body, and an interrupted body is discarded rather than resumed by offset. AutoSync and Air Explorer can continue using `/dav` with their normal PUT flow, but transparent byte-offset resume is not claimed for those clients; that requires client support for the separate upload-session API below. The DAV handler regression fixture verifies a short/interrupted body is not committed. Once the full body is durably queued, a disconnect before the response does not cancel background processing.
+
+
+The worker snapshots the upload policy when it begins planning the queued job. A settings change made before that point applies to the job; the policy and part plan remain fixed after they are saved in its manifest.
 The durable spool and job survive a service restart. Once a Google Photos mutation has an unknown result, the task is marked `uncertain` and the mutation is not replayed automatically. Check the remote library before starting a new upload for an uncertain task.
+
+Terminal `failed` and `conflict` jobs remain queryable but no longer reserve their path, so a client can retry a `PUT` or perform a path operation. `uncertain` remains reserved and blocks `PUT`, delete, copy, or move at that path: a remote mutation may have succeeded, so inspect the remote library before recovery. The current API has no operation to clear an uncertain reservation.
 
 ## Use the upload-session API for byte-offset resume
 

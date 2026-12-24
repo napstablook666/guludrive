@@ -108,7 +108,19 @@ func (s *Server) putFileMode(ctx context.Context, p string, body io.ReadCloser, 
 	if exists {
 		options.ExpectedID, options.ExpectedVersion = &entry.ID, &entry.Version
 	}
-	session, err := s.fs.BeginWrite(ctx, p, options)
+	var session core.WriteSession
+	durableQueue := false
+	if asynchronous {
+		if queuedFS, ok := s.fs.(core.QueuedWriteFileSystem); ok {
+			queued, beginErr := queuedFS.BeginQueuedWrite(ctx, p, options)
+			err = beginErr
+			session = queued
+			durableQueue = beginErr == nil
+		}
+	}
+	if session == nil && err == nil {
+		session, err = s.fs.BeginWrite(ctx, p, options)
+	}
 	if err != nil {
 		return core.Entry{}, false, err
 	}
@@ -126,15 +138,22 @@ func (s *Server) putFileMode(ctx context.Context, p string, body io.ReadCloser, 
 	if err == nil && options.ExpectedLength >= 0 && n != options.ExpectedLength {
 		err = io.ErrUnexpectedEOF
 	}
-	if err == nil {
+	if err != nil && durableQueue && options.ExpectedLength >= 0 && n == options.ExpectedLength && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		err = nil
+	}
+	if err == nil && !durableQueue {
 		err = ctx.Err()
 	}
 	if err != nil {
 		return core.Entry{}, false, err
 	}
 	if asynchronous {
+		commitCtx := ctx
+		if durableQueue {
+			commitCtx = context.Background()
+		}
 		if queued, ok := session.(core.QueuedWriteSession); ok {
-			entry, jobID, commitErr := queued.CommitAsync(ctx)
+			entry, jobID, commitErr := queued.CommitAsync(commitCtx)
 			if commitErr != nil {
 				return core.Entry{}, false, commitErr
 			}

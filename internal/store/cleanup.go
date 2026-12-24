@@ -129,6 +129,9 @@ func (s *Store) recover(ctx context.Context) error {
 			if err = s.setJob(ctx, id, "aborted", "interrupted receiving"); err != nil {
 				return err
 			}
+		} else if j.state == "sealed" {
+			// Sealed jobs are safe worker work; keep recovery from doing slow packing inline.
+			continue
 		} else {
 			if _, err = s.finish(ctx, id); err != nil {
 				s.failJob(id, err)

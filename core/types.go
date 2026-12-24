@@ -152,6 +152,8 @@ type PartsManifest struct {
 	LogicalSize int64        `json:"logicalSize"`
 	Policy      UploadPolicy `json:"policy"`
 	Parts       []ObjectPart `json:"parts"`
+	// Pending marks a durable receipt whose policy and part plan are assigned by the worker.
+	Pending     bool `json:"pending,omitempty"`
 	// AlbumStates keeps per-part receipts independently for every destination album.
 	AlbumStates map[string][]string `json:"albumStates,omitempty"`
 }

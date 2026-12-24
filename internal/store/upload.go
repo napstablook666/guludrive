@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	pathpkg "path"
@@ -25,7 +26,7 @@ func (s *Store) BeginUpload(ctx context.Context, p string, options core.WriteOpt
 	if options.ExpectedLength < 0 || options.ExpectedLength > s.cfg.MaxFileSize {
 		return core.UploadTask{}, core.ErrInvalid
 	}
-	w, err := s.beginWrite(ctx, p, options, true)
+	w, err := s.beginWrite(ctx, p, options, true, false)
 	if err != nil {
 		return core.UploadTask{}, err
 	}
@@ -54,6 +55,10 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (core.UploadTask,
 	if task.State != "receiving" {
 		return task, nil
 	}
+	if task.Offset != task.Size {
+		return task, core.ErrPrecondition
+	}
+
 	checkCtx, done, err := s.start(ctx)
 	if err != nil {
 		return core.UploadTask{}, err
@@ -81,6 +86,17 @@ func (s *Store) CompleteUpload(ctx context.Context, id string) (core.UploadTask,
 		return core.UploadTask{}, err
 	}
 	return s.GetUpload(ctx, id)
+}
+
+// Failed and conflict jobs are terminal and no longer reserve their path. Uncertain
+// jobs stay protected because the remote mutation may have succeeded.
+func (s *Store) hasUnpublishedWrite(ctx context.Context, p string) (bool, error) {
+	var blocked bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM jobs WHERE kind='write' AND state NOT IN ('published','aborted','failed','conflict')
+		AND (path=? OR substr(path,1,length(?)+1)=?||'/')
+	)`, p, p, p).Scan(&blocked)
+	return blocked, err
 }
 
 func (s *Store) GetUpload(ctx context.Context, id string) (core.UploadTask, error) {
@@ -356,7 +372,22 @@ func (s *Store) processPending(ctx context.Context) {
 		if startErr != nil {
 			return
 		}
-		_, finishErr := s.finish(c, id)
+		var finishErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			_, finishErr = s.finish(c, id)
+			if finishErr == nil || ctx.Err() != nil || !s.safePendingRetry(c, id, finishErr) || attempt == 2 {
+				break
+			}
+			delay := time.Duration(100*(attempt+1)) * time.Millisecond
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				done()
+				return
+			case <-timer.C:
+			}
+		}
 		if finishErr != nil {
 			if ctx.Err() != nil {
 				done()
@@ -368,6 +399,33 @@ func (s *Store) processPending(ctx context.Context) {
 		done()
 	}
 }
+func (s *Store) safePendingRetry(ctx context.Context, id string, err error) bool {
+	if err == nil || errors.Is(err, core.ErrUncertain) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	j, err := s.intent(ctx, id)
+	if err != nil || (j.state != "sealed" && j.state != "uploading") || !j.object.Valid {
+		return false
+	}
+	o, err := s.object(ctx, j.object.Int64)
+	if err != nil {
+		return false
+	}
+	for _, part := range o.manifest.Parts {
+		if part.UploadState == "uploading" || part.UploadState == "uncertain" || part.AlbumState == "attaching" || part.AlbumState == "uncertain" {
+			return false
+		}
+	}
+	for _, states := range o.manifest.AlbumStates {
+		for _, state := range states {
+			if state == "attaching" || state == "uncertain" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 
 func (s *Store) expireUploadSessions(ctx context.Context) {
 	rows, err := s.db.QueryContext(ctx, "SELECT job FROM upload_sessions WHERE expires<=? ORDER BY job", time.Now().UnixNano())
