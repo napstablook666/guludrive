@@ -22,6 +22,8 @@ type davRequest struct {
 	length      int64
 	contentType string
 	conditions  webdav.CreateOptions
+	jobID       string
+	headers      http.Header
 	reader      io.ReadSeekCloser
 	entry       *core.Entry
 }
@@ -90,7 +92,7 @@ func (s *Server) davHandler() http.Handler {
 				return
 			}
 		}
-		meta := &davRequest{length: r.ContentLength, contentType: r.Header.Get("Content-Type"), conditions: conditions}
+		meta := &davRequest{length: r.ContentLength, contentType: r.Header.Get("Content-Type"), conditions: conditions, headers: w.Header()}
 		if r.Method == "PUT" {
 			if r.ContentLength > s.maxFile {
 				httpError(w, r, http.StatusRequestEntityTooLarge)
@@ -248,17 +250,23 @@ func (d davFS) Create(ctx context.Context, name string, body io.ReadCloser, opts
 		return nil, false, davError(err)
 	}
 	options := core.WriteOptions{ExpectedLength: -1}
-	if meta, ok := ctx.Value(davRequestKey{}).(*davRequest); ok {
+	var meta *davRequest
+	if current, ok := ctx.Value(davRequestKey{}).(*davRequest); ok {
+		meta = current
 		options.ExpectedLength, options.ContentType = meta.length, meta.contentType
 	}
 	if opts == nil {
 		opts = &webdav.CreateOptions{}
 	}
-	entry, created, err := d.server.putFile(ctx, p, body, options, *opts)
+	entry, created, err := d.server.putDAVFile(ctx, p, body, options, *opts, meta)
 	if err != nil {
 		return nil, false, davError(err)
 	}
-	return davInfo(entry), created, nil
+	info := davInfo(entry)
+	if meta != nil && meta.jobID != "" {
+		info.ETag = ""
+	}
+	return info, created, nil
 }
 
 func (d davFS) RemoveAll(ctx context.Context, name string, opts *webdav.RemoveAllOptions) error {

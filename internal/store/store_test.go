@@ -310,6 +310,117 @@ func emptySpool(t *testing.T, s *Store) {
 	}
 }
 
+func TestCommitAsyncReturnsBeforeBackendPublication(t *testing.T) {
+	s, backend := newTestStore(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	backend.mu.Lock()
+	var startOnce sync.Once
+	backend.uploadErr = func(core.UploadRequest) error {
+		startOnce.Do(func() { close(started) })
+		<-release
+		return nil
+	}
+	backend.mu.Unlock()
+
+	w := writer(t, s, "/bucket/queued.bin", "durable payload")
+	queued, ok := w.(core.QueuedWriteSession)
+	if !ok {
+		t.Fatal("write session does not support durable asynchronous commit")
+	}
+	_, id, err := queued.CommitAsync(context.Background())
+	if err != nil || !validUploadID(id) {
+		t.Fatal("queue upload", id, err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background worker did not start backend publication")
+	}
+	if _, err = s.Stat(context.Background(), "/bucket/queued.bin"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal("unpublished upload became visible", err)
+	}
+	unblock()
+	waitForUploadState(t, s, id, "published")
+	if got := get(t, s, "/bucket/queued.bin"); got != "durable payload" {
+		t.Fatalf("published payload %q", got)
+	}
+}
+
+func TestResumableUploadSurvivesStoreRestart(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	task, err := s.BeginUpload(ctx, "/bucket/resumed.bin", core.WriteOptions{ExpectedLength: 6})
+	if err != nil || task.State != "receiving" || task.Offset != 0 {
+		t.Fatal("begin resumable upload", task, err)
+	}
+	if err := s.Remove(ctx, "/bucket"); !errors.Is(err, core.ErrConflict) {
+		t.Fatal("bucket removal must preserve active resumable uploads", err)
+	}
+	s = reopen(t, s)
+	task, err = s.AppendUpload(ctx, task.ID, 0, 3, strings.NewReader("ab"))
+	if !errors.Is(err, io.ErrUnexpectedEOF) || task.Offset != 2 {
+		t.Fatal("persist interrupted upload chunk", task, err)
+	}
+	s = reopen(t, s)
+	task, err = s.GetUpload(ctx, task.ID)
+	if err != nil || task.State != "receiving" || task.Offset != 2 {
+		t.Fatal("resume offset after restart", task, err)
+	}
+	task, err = s.AppendUpload(ctx, task.ID, task.Offset, 4, strings.NewReader("cdef"))
+	if err != nil || task.Offset != 6 {
+		t.Fatal("persist resumed upload chunk", task, err)
+	}
+	task, err = s.CompleteUpload(ctx, task.ID)
+	if err != nil || task.State == "receiving" {
+		t.Fatal("queue completed upload", task, err)
+	}
+	waitForUploadState(t, s, task.ID, "published")
+	if got := get(t, s, "/bucket/resumed.bin"); got != "abcdef" {
+		t.Fatalf("resumed payload %q", got)
+	}
+}
+
+func TestExpiredUploadCannotComplete(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	task, err := s.BeginUpload(ctx, "/bucket/expired.bin", core.WriteOptions{ExpectedLength: 1})
+	if err != nil {
+		t.Fatal("begin upload", err)
+	}
+	if _, err = s.db.Exec("UPDATE upload_sessions SET expires=0 WHERE job=?", task.ID); err != nil {
+		t.Fatal("expire upload", err)
+	}
+	if _, err = s.CompleteUpload(ctx, task.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal("expired upload was queued", err)
+	}
+}
+
+func waitForUploadState(t *testing.T, s *Store, id, want string) core.UploadTask {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		task, err := s.GetUpload(context.Background(), id)
+		if err != nil {
+			t.Fatal("read upload task", err)
+		}
+		if task.State == want {
+			return task
+		}
+		if task.State == "uncertain" || task.State == "failed" || task.State == "conflict" || task.State == "aborted" {
+			t.Fatalf("upload entered terminal state %q", task.State)
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("upload state remained %q, want %q", task.State, want)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 func TestSegmentedReadAndAlbumMembership(t *testing.T) {
 	s, b := newTestStore(t)
 	ctx := context.Background()

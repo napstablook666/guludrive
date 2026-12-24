@@ -143,6 +143,13 @@ func (s *Store) Remove(ctx context.Context, p string) error {
 	if e != nil {
 		return e
 	}
+	var hasUpload bool
+	if e = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs j JOIN upload_sessions u ON u.job=j.id WHERE j.path=? OR substr(j.path,1,length(?)+1)=?||'/')`, p, p, p).Scan(&hasUpload); e != nil {
+		return e
+	}
+	if hasUpload {
+		return core.ErrConflict
+	}
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return e

@@ -31,6 +31,7 @@ type writeSession struct {
 	result   core.Entry
 	ctx      context.Context
 	cancel   context.CancelFunc
+	resumable bool
 }
 
 func newID() (string, error) {
@@ -42,6 +43,10 @@ func newID() (string, error) {
 }
 
 func (s *Store) BeginWrite(ctx context.Context, p string, opts core.WriteOptions) (core.WriteSession, error) {
+	return s.beginWrite(ctx, p, opts, false)
+}
+
+func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions, resumable bool) (core.WriteSession, error) {
 	p, e := core.NormalizePath(p)
 	if e != nil {
 		return nil, e
@@ -50,6 +55,9 @@ func (s *Store) BeginWrite(ctx context.Context, p string, opts core.WriteOptions
 		return nil, core.ErrInvalid
 	}
 	request := ctx
+	if resumable {
+		request = s.ctx
+	}
 	ctx, done, e := s.mutation(ctx)
 	if e != nil {
 		return nil, e
@@ -95,6 +103,17 @@ func (s *Store) BeginWrite(ctx context.Context, p string, opts core.WriteOptions
 	if e != nil {
 		return nil, e
 	}
+	if resumable {
+		e = f.Sync()
+		if e == nil {
+			e = syncDirectory(filepath.Dir(spool))
+		}
+		if e != nil {
+			_ = f.Close()
+			_ = os.Remove(spool)
+			return nil, e
+		}
+	}
 	now := time.Now()
 	mt := now
 	if opts.ModTime != nil {
@@ -110,14 +129,32 @@ func (s *Store) BeginWrite(ctx context.Context, p string, opts core.WriteOptions
 		v := *opts.ExpectedVersion
 		opts.ExpectedVersion = &v
 	}
-	_, e = s.db.ExecContext(ctx, `INSERT INTO jobs(id,kind,path,state,created,updated,spool,album,account,expected_id,expected_version,content_type,mtime) VALUES(?,'write',?,'receiving',?,?,?,?,?,?,?,?,?)`, id, p, now.UnixNano(), now.UnixNano(), spool, album.ID, album.AccountID, existing.ID, existing.Version, opts.ContentType, mt.UnixNano())
+	jobSQL := `INSERT INTO jobs(id,kind,path,state,created,updated,spool,album,account,expected_id,expected_version,content_type,mtime) VALUES(?,'write',?,'receiving',?,?,?,?,?,?,?,?,?)`
+	if resumable {
+		tx, txErr := s.db.BeginTx(ctx, nil)
+		if txErr != nil {
+			e = txErr
+		} else {
+			_, e = tx.ExecContext(ctx, jobSQL, id, p, now.UnixNano(), now.UnixNano(), spool, album.ID, album.AccountID, existing.ID, existing.Version, opts.ContentType, mt.UnixNano())
+			if e == nil {
+				_, e = tx.ExecContext(ctx, "INSERT INTO upload_sessions(job,expected_length,bucket_id,expires) VALUES(?,?,?,?)", id, opts.ExpectedLength, bucket.ID, time.Now().Add(uploadSessionTTL).UnixNano())
+			}
+			if e == nil {
+				e = tx.Commit()
+			} else {
+				_ = tx.Rollback()
+			}
+		}
+	} else {
+		_, e = s.db.ExecContext(ctx, jobSQL, id, p, now.UnixNano(), now.UnixNano(), spool, album.ID, album.AccountID, existing.ID, existing.Version, opts.ContentType, mt.UnixNano())
+	}
 	if e != nil {
 		f.Close()
 		os.Remove(spool)
 		return nil, e
 	}
 	c, cancel := context.WithCancel(request)
-	w := &writeSession{s: s, id: id, p: p, bucketID: bucket.ID, f: f, opts: opts, ctx: c, cancel: cancel}
+	w := &writeSession{s: s, id: id, p: p, bucketID: bucket.ID, f: f, opts: opts, ctx: c, cancel: cancel, resumable: resumable}
 	s.stateMu.Lock()
 	if e = ctx.Err(); e != nil || s.closed {
 		s.stateMu.Unlock()
@@ -129,7 +166,9 @@ func (s *Store) BeginWrite(ctx context.Context, p string, opts core.WriteOptions
 	}
 	s.sessions[w] = struct{}{}
 	s.stateMu.Unlock()
-	context.AfterFunc(c, func() { _ = w.Abort() })
+	if !resumable {
+		context.AfterFunc(c, func() { _ = w.Abort() })
+	}
 	return w, nil
 }
 
@@ -165,7 +204,7 @@ func (w *writeSession) Write(p []byte) (int, error) {
 }
 
 func (w *writeSession) finishedError() error {
-	if w.result.ID == 0 && w.ctx.Err() != nil {
+	if w.result.ID == 0 && w.result.Path == "" && w.ctx.Err() != nil {
 		return w.ctx.Err()
 	}
 	return core.ErrConflict
@@ -187,6 +226,7 @@ func (w *writeSession) abortLocked() error {
 	if w.f != nil {
 		w.f.Close()
 	}
+	_, _ = w.s.db.ExecContext(context.Background(), "DELETE FROM upload_sessions WHERE job=?", w.id)
 	w.s.setJob(context.Background(), w.id, "aborted", "write aborted")
 	w.s.cleanupJob(w.id)
 	w.detach()
@@ -210,17 +250,26 @@ func (w *writeSession) Abort() error {
 func (w *writeSession) Close() error { return w.Abort() }
 
 func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
+	entry, _, err := w.commit(ctx, false)
+	return entry, err
+}
+
+func (w *writeSession) CommitAsync(ctx context.Context) (core.Entry, string, error) {
+	return w.commit(ctx, true)
+}
+
+func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entry, string, error) {
 	s := w.s
 	c, done, e := s.start(ctx)
 	if e != nil {
 		w.Abort()
-		return core.Entry{}, e
+		return core.Entry{}, "", e
 	}
 	defer done()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.done {
-		return core.Entry{}, w.finishedError()
+		return core.Entry{}, "", w.finishedError()
 	}
 	// Combine request, session and store cancellation without any state lock.
 	c, cancel := context.WithCancel(c)
@@ -233,16 +282,16 @@ func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
 	}
 	if e != nil {
 		w.abortLocked()
-		return core.Entry{}, e
+		return core.Entry{}, "", e
 	}
 	bucket, err := s.bucket(c, w.p)
 	if err != nil || bucket.ID != w.bucketID {
 		w.abortLocked()
-		return core.Entry{}, core.ErrConflict
+		return core.Entry{}, "", core.ErrConflict
 	}
 	if w.opts.ExpectedLength >= 0 && w.count != w.opts.ExpectedLength {
 		w.abortLocked()
-		return core.Entry{}, fmt.Errorf("%w: short input", core.ErrInvalid)
+		return core.Entry{}, "", fmt.Errorf("%w: short input", core.ErrInvalid)
 	}
 	if e = w.f.Sync(); e == nil {
 		e = w.f.Close()
@@ -252,7 +301,7 @@ func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
 	}
 	if e != nil {
 		w.abortLocked()
-		return core.Entry{}, e
+		return core.Entry{}, "", e
 	}
 	policy, e := s.cfg.UploadPolicy(c)
 	if e != nil || !validPolicy(policy) {
@@ -260,7 +309,7 @@ func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
 		if e == nil {
 			e = core.ErrInvalid
 		}
-		return core.Entry{}, safeError(e, "upload policy")
+		return core.Entry{}, "", safeError(e, "upload policy")
 	}
 	plans, e := s.cfg.Packer.Plan(w.count, policy)
 	manifest := core.PartsManifest{Version: 1, LogicalSize: w.count, Policy: policy, Parts: make([]core.ObjectPart, len(plans))}
@@ -275,12 +324,12 @@ func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
 	}
 	if e != nil {
 		w.abortLocked()
-		return core.Entry{}, safeError(e, "plan upload")
+		return core.Entry{}, "", safeError(e, "plan upload")
 	}
 	raw, e := manifestJSON(manifest)
 	if e != nil {
 		w.abortLocked()
-		return core.Entry{}, e
+		return core.Entry{}, "", e
 	}
 	tx, e := s.db.BeginTx(c, nil)
 	if e == nil {
@@ -297,6 +346,9 @@ func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
 				if e == nil {
 					_, e = tx.ExecContext(c, "UPDATE jobs SET object=?,state='sealed',length=?,updated=? WHERE id=? AND state='receiving'", oid, w.count, time.Now().UnixNano(), w.id)
 				}
+				if e == nil {
+					_, e = tx.ExecContext(c, "DELETE FROM upload_sessions WHERE job=?", w.id)
+				}
 			}
 		}
 		if e == nil {
@@ -305,11 +357,19 @@ func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
 	}
 	if e != nil {
 		w.abortLocked()
-		return core.Entry{}, e
+		return core.Entry{}, "", e
 	}
 	// The manifest and immutable policy are durable before any carrier work.
 	w.done = true
 	defer w.detach()
+	if asynchronous {
+		entry := core.Entry{Path: w.p, Name: path.Base(w.p), Size: w.count, ModTime: time.Now(), ContentType: w.opts.ContentType}
+		if w.opts.ModTime != nil {
+			entry.ModTime = *w.opts.ModTime
+		}
+		s.signalWork()
+		return entry, w.id, nil
+	}
 	entry, e := s.finish(c, w.id)
 	if e == nil {
 		w.result = entry
@@ -317,7 +377,7 @@ func (w *writeSession) Commit(ctx context.Context) (core.Entry, error) {
 		s.failJob(w.id, e)
 	}
 	s.cleanupJob(w.id)
-	return entry, e
+	return entry, "", e
 }
 
 func syncFile(p string) error {
@@ -513,3 +573,4 @@ func (s *Store) finish(ctx context.Context, id string) (core.Entry, error) {
 }
 
 var _ core.WriteSession = (*writeSession)(nil)
+var _ core.QueuedWriteSession = (*writeSession)(nil)

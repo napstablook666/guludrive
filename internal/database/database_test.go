@@ -19,11 +19,11 @@ func TestDatabaseSmoke(t *testing.T) {
 		t.Fatal("database must use a single connection")
 	}
 	for query, want := range map[string]int{
-		"PRAGMA user_version": 3,
+		"PRAGMA user_version": 4,
 		"PRAGMA foreign_keys": 1,
 		"PRAGMA synchronous":  2,
 		"PRAGMA busy_timeout": 5000,
-		"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'":                         6,
+		"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'":                         7,
 		`SELECT count(*) FROM pragma_table_info('objects') WHERE name='parts' AND "notnull"=1`:                       1,
 		"SELECT count(*) FROM entries WHERE id=1 AND parent IS NULL AND name='' AND dir=1 AND mtime=0 AND version=1": 1,
 	} {
@@ -78,6 +78,33 @@ func TestDatabaseSmoke(t *testing.T) {
 			unexpected.Close()
 		}
 		t.Fatal("runtime accepted an unsupported schema", err)
+	}
+}
+
+func TestMigrateVersionThreeUploadSessions(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.ExecContext(ctx, `INSERT INTO jobs(id,kind,path,state,created,updated) VALUES('legacy','write','/bucket/file','published',1,1);
+DROP TABLE upload_sessions;
+PRAGMA user_version=3;`); err != nil {
+		t.Fatal(err)
+	}
+	if err = Initialize(ctx, db); err != nil {
+		t.Fatal("version 3 migration failed", err)
+	}
+	var version, retained, sessions int
+	if err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 4 {
+		t.Fatal("migration version", version, err)
+	}
+	if err = db.QueryRowContext(ctx, "SELECT count(*) FROM jobs WHERE id='legacy'").Scan(&retained); err != nil || retained != 1 {
+		t.Fatal("migration changed existing jobs", retained, err)
+	}
+	if err = db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='upload_sessions'").Scan(&sessions); err != nil || sessions != 1 {
+		t.Fatal("migration did not create upload sessions", sessions, err)
 	}
 }
 
