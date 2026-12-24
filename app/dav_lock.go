@@ -194,12 +194,45 @@ type davIfList struct {
 	conds []davIfCondition
 }
 
-// parseDAVIfHeader implements RFC 4918 section 10.4 list/condition grammar.
+// parseDAVIfHeader implements RFC 4918 section 10.4 list/condition grammar and
+// also accepts bare state-token/ETag conditions emitted by several WebDAV clients
+// (for example `If: <opaquelocktoken:...>` or `If: ["etag"]` without parentheses).
 func parseDAVIfHeader(s string) ([]davIfList, error) {
 	i, n := 0, len(s)
 	skipWS := func() {
 		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
 			i++
+		}
+	}
+	parseCondition := func() (davIfCondition, error) {
+		negate := false
+		if strings.HasPrefix(s[i:], "Not") && i+3 < n && (s[i+3] == ' ' || s[i+3] == '\t') {
+			negate = true
+			i += 3
+			skipWS()
+		}
+		if i >= n {
+			return davIfCondition{}, core.ErrInvalid
+		}
+		switch s[i] {
+		case '<':
+			end := strings.IndexByte(s[i+1:], '>')
+			if end < 0 {
+				return davIfCondition{}, core.ErrInvalid
+			}
+			cond := davIfCondition{negate: negate, token: s[i+1 : i+1+end]}
+			i += end + 2
+			return cond, nil
+		case '[':
+			end := strings.IndexByte(s[i+1:], ']')
+			if end < 0 {
+				return davIfCondition{}, core.ErrInvalid
+			}
+			cond := davIfCondition{negate: negate, token: s[i+1 : i+1+end], isEtag: true}
+			i += end + 2
+			return cond, nil
+		default:
+			return davIfCondition{}, core.ErrInvalid
 		}
 	}
 	parseList := func() ([]davIfCondition, error) {
@@ -217,34 +250,45 @@ func parseDAVIfHeader(s string) ([]davIfList, error) {
 				}
 				return conds, nil
 			}
-			negate := false
-			if strings.HasPrefix(s[i:], "Not") && i+3 < n && (s[i+3] == ' ' || s[i+3] == '\t') {
-				negate = true
-				i += 3
-				skipWS()
+			cond, err := parseCondition()
+			if err != nil {
+				return nil, err
 			}
+			conds = append(conds, cond)
+		}
+	}
+	// parseBareList consumes conditions until the next tagged list `<tag> (`
+	// or end of input.
+	parseBareList := func() ([]davIfCondition, error) {
+		conds := make([]davIfCondition, 0, 2)
+		for {
+			skipWS()
 			if i >= n {
-				return nil, core.ErrInvalid
+				break
 			}
-			switch s[i] {
-			case '<':
+			if s[i] == '<' {
 				end := strings.IndexByte(s[i+1:], '>')
 				if end < 0 {
 					return nil, core.ErrInvalid
 				}
-				conds = append(conds, davIfCondition{negate: negate, token: s[i+1 : i+1+end]})
-				i += end + 2
-			case '[':
-				end := strings.IndexByte(s[i+1:], ']')
-				if end < 0 {
-					return nil, core.ErrInvalid
+				after := i + end + 2
+				for after < n && (s[after] == ' ' || s[after] == '\t') {
+					after++
 				}
-				conds = append(conds, davIfCondition{negate: negate, token: s[i+1 : i+1+end], isEtag: true})
-				i += end + 2
-			default:
-				return nil, core.ErrInvalid
+				if after < n && s[after] == '(' {
+					break // next tagged list begins
+				}
 			}
+			cond, err := parseCondition()
+			if err != nil {
+				return nil, err
+			}
+			conds = append(conds, cond)
 		}
+		if len(conds) == 0 {
+			return nil, core.ErrInvalid
+		}
+		return conds, nil
 	}
 
 	lists := make([]davIfList, 0, 2)
@@ -260,25 +304,44 @@ func parseDAVIfHeader(s string) ([]davIfList, error) {
 				return nil, core.ErrInvalid
 			}
 			tag := s[i+1 : i+1+end]
-			i += end + 2
-			count := 0
-			for {
-				skipWS()
-				if i >= n || s[i] != '(' {
-					break
-				}
-				conds, err := parseList()
-				if err != nil {
-					return nil, err
-				}
-				lists = append(lists, davIfList{tag: tag, conds: conds})
-				count++
+			after := i + end + 2
+			probe := after
+			for probe < n && (s[probe] == ' ' || s[probe] == '\t') {
+				probe++
 			}
-			if count == 0 {
-				return nil, core.ErrInvalid
+			if probe < n && s[probe] == '(' {
+				i = after
+				count := 0
+				for {
+					skipWS()
+					if i >= n || s[i] != '(' {
+						break
+					}
+					conds, err := parseList()
+					if err != nil {
+						return nil, err
+					}
+					lists = append(lists, davIfList{tag: tag, conds: conds})
+					count++
+				}
+				if count == 0 {
+					return nil, core.ErrInvalid
+				}
+				continue
 			}
+			conds, err := parseBareList()
+			if err != nil {
+				return nil, err
+			}
+			lists = append(lists, davIfList{conds: conds})
 		case '(':
 			conds, err := parseList()
+			if err != nil {
+				return nil, err
+			}
+			lists = append(lists, davIfList{conds: conds})
+		case '[', 'N':
+			conds, err := parseBareList()
 			if err != nil {
 				return nil, err
 			}

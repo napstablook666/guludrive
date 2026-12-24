@@ -52,11 +52,15 @@ func BenchmarkGoDAVBaseline(b *testing.B) {
 	b.Run("propfind-10000-complete-xml", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			req, err := http.NewRequest("PROPFIND", httpServer.URL+"/dav/fixture/", nil)
-			if err != nil { b.Fatal(err) }
+			if err != nil {
+				b.Fatal(err)
+			}
 			req.SetBasicAuth("admin", "test-password")
 			req.Header.Set("Depth", "1")
 			res, err := client.Do(req)
-			if err != nil { b.Fatal(err) }
+			if err != nil {
+				b.Fatal(err)
+			}
 			if res.StatusCode != http.StatusMultiStatus {
 				res.Body.Close()
 				b.Fatalf("PROPFIND status %d", res.StatusCode)
@@ -66,13 +70,17 @@ func BenchmarkGoDAVBaseline(b *testing.B) {
 			decoder := xml.NewDecoder(res.Body)
 			for {
 				token, err := decoder.Token()
-				if err == io.EOF { break }
+				if err == io.EOF {
+					break
+				}
 				if err != nil {
 					res.Body.Close()
 					b.Fatalf("decode PROPFIND XML: %v", err)
 				}
 				start, ok := token.(xml.StartElement)
-				if !ok || start.Name.Local != "href" { continue }
+				if !ok || start.Name.Local != "href" {
+					continue
+				}
 				var href string
 				if err := decoder.DecodeElement(&href, &start); err != nil {
 					res.Body.Close()
@@ -84,27 +92,37 @@ func BenchmarkGoDAVBaseline(b *testing.B) {
 				}
 				hrefs[href] = struct{}{}
 			}
-			if err := res.Body.Close(); err != nil { b.Fatalf("close PROPFIND response: %v", err) }
-			if len(hrefs) != files+1 { b.Fatalf("PROPFIND returned %d unique entries, want %d", len(hrefs), files+1) }
+			if err := res.Body.Close(); err != nil {
+				b.Fatalf("close PROPFIND response: %v", err)
+			}
+			if len(hrefs) != files+1 {
+				b.Fatalf("PROPFIND returned %d unique entries, want %d", len(hrefs), files+1)
+			}
 		}
 	})
 
 	b.Run("random-range-1m-first-byte", func(b *testing.B) {
 		rng := rand.New(rand.NewSource(0x47554c55))
 		samples, writer := openBaselineSamples(b, "random-read")
-		if samples != nil { defer samples.Close() }
+		if samples != nil {
+			defer samples.Close()
+		}
 		b.SetBytes(rangeSize)
 		for i := 0; i < b.N; i++ {
 			start := rng.Intn(payloadSize - rangeSize + 1)
 			name := fmt.Sprintf("random-read-%05d", i)
 			filePath := fmt.Sprintf("/dav/fixture/item-%05d.bin", i%files)
 			req, err := http.NewRequest(http.MethodGet, httpServer.URL+filePath, nil)
-			if err != nil { b.Fatal(err) }
+			if err != nil {
+				b.Fatal(err)
+			}
 			req.SetBasicAuth("admin", "test-password")
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+rangeSize-1))
 			began := time.Now()
 			res, err := client.Do(req)
-			if err != nil { b.Fatal(err) }
+			if err != nil {
+				b.Fatal(err)
+			}
 			if res.StatusCode != http.StatusPartialContent {
 				res.Body.Close()
 				b.Fatalf("range status %d", res.StatusCode)
@@ -118,21 +136,31 @@ func BenchmarkGoDAVBaseline(b *testing.B) {
 			bodyBegan := time.Now()
 			n, err := io.Copy(io.Discard, res.Body)
 			closeErr := res.Body.Close()
-			if err != nil { b.Fatalf("read range body: %v", err) }
-			if n != rangeSize-1 { b.Fatalf("read %d range bytes after first byte, want %d", n, rangeSize-1) }
-			if closeErr != nil { b.Fatalf("close range response: %v", closeErr) }
+			if err != nil {
+				b.Fatalf("read range body: %v", err)
+			}
+			if n != rangeSize-1 {
+				b.Fatalf("read %d range bytes after first byte, want %d", n, rangeSize-1)
+			}
+			if closeErr != nil {
+				b.Fatalf("close range response: %v", closeErr)
+			}
 			if writer != nil {
 				if err := writer.Write([]string{
 					name, strconv.Itoa(i), filePath, strconv.Itoa(start),
 					strconv.FormatInt(firstByte.Nanoseconds(), 10),
 					strconv.FormatInt(time.Since(bodyBegan).Nanoseconds(), 10),
 					strconv.Itoa(rangeSize), "206",
-				}); err != nil { b.Fatalf("write raw read sample: %v", err) }
+				}); err != nil {
+					b.Fatalf("write raw read sample: %v", err)
+				}
 			}
 		}
 		if writer != nil {
 			writer.Flush()
-			if err := writer.Error(); err != nil { b.Fatal(err) }
+			if err := writer.Error(); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }
@@ -165,41 +193,59 @@ func openBaselineSamples(b *testing.B, name string) (*os.File, *csv.Writer) {
 // TestGoDAVBaselineEdgeCases keeps protocol behavior in the baseline contract.
 func TestGoDAVBaselineEdgeCases(t *testing.T) {
 	fs := &smokeFS{files: map[string]smokeFile{
-		"/": {entry: coreEntry("/", "", true)},
-		"/fixture": {entry: coreEntry("/fixture", "fixture", true)},
+		"/":               {entry: coreEntry("/", "", true)},
+		"/fixture":        {entry: coreEntry("/fixture", "fixture", true)},
 		"/fixture/中文.txt": {entry: core.Entry{ID: 3, Path: "/fixture/中文.txt", Name: "中文.txt", Size: 3}, data: []byte("old")},
 	}, nextID: 4}
 	s, err := newTestServer(t, Config{DataDir: t.TempDir(), MaxFileSize: 1024}, fs, smokeAccounts{}, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer s.Close(context.Background())
 	h := httptest.NewServer(s.Handler())
 	defer h.Close()
 	request := func(method, path string, body io.Reader) *http.Response {
 		r, err := http.NewRequest(method, h.URL+path, body)
-		if err != nil { t.Fatal(err) }
+		if err != nil {
+			t.Fatal(err)
+		}
 		r.SetBasicAuth("admin", "test-password")
 		res, err := h.Client().Do(r)
-		if err != nil { t.Fatal(err) }
+		if err != nil {
+			t.Fatal(err)
+		}
 		return res
 	}
 	res := request(http.MethodGet, "/dav/fixture/%E4%B8%AD%E6%96%87.txt", nil)
 	res.Body.Close()
-	if res.StatusCode != http.StatusOK { t.Fatalf("unicode path status %d", res.StatusCode) }
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("unicode path status %d", res.StatusCode)
+	}
 	res = request(http.MethodPut, "/dav/fixture/%E4%B8%AD%E6%96%87.txt", strings.NewReader("replacement"))
 	res.Body.Close()
-	if res.StatusCode != http.StatusCreated { t.Fatalf("overwrite status %d", res.StatusCode) }
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("overwrite status %d, want 204", res.StatusCode)
+	}
 	res = request(http.MethodGet, "/dav/fixture/%E4%B8%AD%E6%96%87.txt", nil)
 	data, err := io.ReadAll(res.Body)
 	res.Body.Close()
-	if err != nil { t.Fatal(err) }
-	if string(data) != "replacement" { t.Fatalf("overwrite payload %q", data) }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "replacement" {
+		t.Fatalf("overwrite payload %q", data)
+	}
 	res = request(http.MethodGet, "/dav/fixture/%E4%B8%AD%E6%96%87.txt", nil)
 	res.Body.Close()
-	if got := res.Header.Get("Content-Length"); got != strconv.Itoa(len("replacement")) { t.Fatalf("length %s", got) }
+	if got := res.Header.Get("Content-Length"); got != strconv.Itoa(len("replacement")) {
+		t.Fatalf("length %s", got)
+	}
 }
 
 func coreEntry(path, name string, dir bool) core.Entry {
 	entry := core.Entry{ID: 1, Path: path, Name: name, IsDir: dir}
-	if !dir { entry.Size = 2 << 20 }
+	if !dir {
+		entry.Size = 2 << 20
+	}
 	return entry
 }

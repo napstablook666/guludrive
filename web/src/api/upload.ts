@@ -7,6 +7,7 @@ export function uploadFile(
   existing: Entry | undefined,
   progress: (loaded: number, total: number) => void,
   signal: AbortSignal,
+  overwrite = false,
 ): Promise<Entry> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -16,8 +17,10 @@ export function uploadFile(
     xhr.withCredentials = true
     xhr.setRequestHeader('X-GuluDrive-Request', '1')
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
-    xhr.setRequestHeader(existing ? 'If-Match' : 'If-None-Match', existing ? etag(existing) : '*')
+    if (existing) xhr.setRequestHeader('If-Match', etag(existing))
+    else if (!overwrite) xhr.setRequestHeader('If-None-Match', '*')
     // File is sent directly; the browser supplies its known Content-Length.
+    // The server segments it into carriers and publishes atomically.
     xhr.upload.onprogress = (event) =>
       progress(event.loaded, event.lengthComputable ? event.total : file.size)
     xhr.onload = () => {

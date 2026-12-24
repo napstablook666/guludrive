@@ -14,9 +14,33 @@ env:
   GOWORK: off
 
 jobs:
-  verify:
+  backend:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: go.sum
+      - name: Provide minimal embed stub for backend tests
+        run: |
+          mkdir -p internal/webui/dist
+          printf '<!doctype html><script type="module"></script>\n' > internal/webui/dist/index.html
+      - name: Go vet
+        run: go vet ./...
+      - name: Go backend, store, media and protocol tests
+        run: go test ./app ./core/... ./internal/... -count=1 -timeout 20m
+      - name: Go race tests on DAV, store and photos paths
+        run: go test -race ./app ./internal/store ./internal/photos -count=1 -timeout 20m
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -35,9 +59,5 @@ jobs:
           cd web
           npm ci
           npm run build
-      - name: Go vet
-        run: go vet ./...
-      - name: Go full test suite
-        run: go test ./... -count=1 -timeout 20m
-      - name: Go race tests on streaming and store paths
-        run: go test -race ./app ./internal/store ./internal/photos -count=1 -timeout 20m
+      - name: Verify embedded Web assets
+        run: go test ./internal/webui -count=1

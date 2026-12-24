@@ -168,9 +168,14 @@ func (s *Server) davHandler() http.Handler {
 		}
 		// Keep the mounted URL intact: FileInfo.Path supplies /dav hrefs and
 		// the adapter trims /dav from both source and parsed Destination paths.
+		// RFC 4918 `If` headers were already evaluated by checkDAVPreconditions;
+		// drop them before the WebDAV library applies its own If-Match checks.
+		clean := r.WithContext(context.WithValue(r.Context(), davRequestKey{}, meta))
+		clean.Header = r.Header.Clone()
+		clean.Header.Del("If")
 		if r.Method == "DELETE" || r.Method == "MOVE" {
 			tracked := &davStatusWriter{ResponseWriter: output}
-			protocol.ServeHTTP(tracked, r.WithContext(context.WithValue(r.Context(), davRequestKey{}, meta)))
+			protocol.ServeHTTP(tracked, clean)
 			if tracked.status >= 200 && tracked.status < 300 {
 				if r.Method == "DELETE" {
 					s.deleteDAVPropsTree(r.Context(), p)
@@ -184,7 +189,7 @@ func (s *Server) davHandler() http.Handler {
 			}
 			return
 		}
-		protocol.ServeHTTP(output, r.WithContext(context.WithValue(r.Context(), davRequestKey{}, meta)))
+		protocol.ServeHTTP(output, clean)
 		if response != nil {
 			response.finish(r)
 		}

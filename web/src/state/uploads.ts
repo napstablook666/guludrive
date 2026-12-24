@@ -1,12 +1,19 @@
-import { computed, ref } from 'vue'
-import { ApiError } from '../api/client'
-import { uploadFile } from '../api/upload'
+import { computed, reactive, ref } from 'vue'
+import { api, ApiError } from '../api/client'
 import type { Entry } from '../api/models'
-import { joinPath } from '../lib/paths'
-import { noteError, reportError } from './feedback'
+import { uploadFile } from '../api/upload'
+import { joinPath, parentPath } from '../lib/paths'
+import { describeError } from './feedback'
+import { invalidateFolderTree } from './navigation'
 import { refreshBuckets } from './workspace'
 
-type UploadState =
+export interface UploadCandidate {
+  file: File
+  existing?: Entry
+  overwrite?: boolean
+}
+
+export type UploadState =
   | 'queued'
   | 'uploading'
   | 'publishing'
@@ -14,108 +21,213 @@ type UploadState =
   | 'failed'
   | 'cancelled'
   | 'skipped'
-interface UploadItem {
-  id: number
+
+export interface UploadItem {
+  id: string
   name: string
   path: string
   size: number
+  loaded: number
   percent: number
   state: UploadState
-  error?: unknown
+  error?: string
 }
-interface UploadCandidate {
-  file: File
-  existing?: Entry
-}
-export const uploadItems = ref<UploadItem[]>([])
-export const uploadRevision = ref(0)
-export const uploadsRunning = ref(false)
-export const uploadCompleted = computed(
-  () => uploadItems.value.filter((item) => item.state === 'uploaded').length,
-)
-let nextID = 0
-let activeID: number | null = null
-let controller: AbortController | null = null
-const files = new Map<number, UploadCandidate>()
 
-export function cancelUpload(id: number): void {
-  const item = uploadItems.value.find((value) => value.id === id)
-  if (!item) return
-  if (id === activeID) controller?.abort()
-  else if (item.state === 'queued') {
-    item.state = 'skipped'
-    files.delete(id)
+interface UploadJob {
+  candidate: UploadCandidate
+  targetDir: string
+  relativePath: string
+}
+
+export const uploadItems = reactive<UploadItem[]>([])
+export const uploadsRunning = ref(false)
+export const uploadRevision = ref(0)
+// Number of uploads that finished successfully (or were skipped).
+export const uploadCompleted = computed(
+  () => uploadItems.filter((item) => item.state === 'uploaded' || item.state === 'skipped').length,
+)
+
+const MAX_PARALLEL = 2
+const pendingIds: string[] = []
+const jobs = new Map<string, UploadJob>()
+const controllers = new Map<string, AbortController>()
+const createdDirs = new Set<string>()
+const dirPromises = new Map<string, Promise<void>>()
+let nextId = 1
+let draining = false
+
+function ensureDirectoryOne(dir: string): Promise<void> {
+  if (dir === '/' || createdDirs.has(dir)) return Promise.resolve()
+  const pending = dirPromises.get(dir)
+  if (pending) return pending
+  const task = api
+    .createDirectory(dir)
+    .then(() => {
+      createdDirs.add(dir)
+    })
+    .catch((err: unknown) => {
+      if (err instanceof ApiError && err.status === 409) {
+        createdDirs.add(dir)
+        return
+      }
+      throw err
+    })
+    .finally(() => {
+      dirPromises.delete(dir)
+    })
+  dirPromises.set(dir, task)
+  return task
+}
+
+async function ensureDirectory(dir: string): Promise<void> {
+  if (dir === '/' || createdDirs.has(dir)) return
+  const segments = dir.split('/').filter(Boolean)
+  let current = ''
+  for (const segment of segments) {
+    current += '/' + segment
+    await ensureDirectoryOne(current)
   }
+  invalidateFolderTree(parentPath(dir))
 }
-export function clearFinishedUploads(): void {
-  uploadItems.value = uploadItems.value.filter((item) =>
-    ['queued', 'uploading', 'publishing'].includes(item.state),
-  )
-}
-export function enqueueUploads(candidates: UploadCandidate[], directory: string): void {
-  if (uploadsRunning.value || candidates.length === 0) return
-  clearFinishedUploads()
-  uploadItems.value = candidates.map(({ file, existing }) => {
-    const id = ++nextID
-    files.set(id, { file, existing })
-    return {
+
+export function enqueueUploads(candidates: UploadCandidate[], baseDir: string): void {
+  for (const candidate of candidates) {
+    const file = candidate.file
+    const relativePath = file.webkitRelativePath || file.name
+    const slash = relativePath.lastIndexOf('/')
+    const subDir = slash >= 0 ? relativePath.slice(0, slash) : ''
+    const targetDir = subDir ? joinPath(baseDir, subDir) : baseDir
+    const path = joinPath(targetDir, file.name)
+    const id = String(Date.now()) + '-' + nextId++
+    uploadItems.unshift({
       id,
-      name: file.name,
-      path: joinPath(directory, file.name),
+      name: relativePath,
+      path,
       size: file.size,
+      loaded: 0,
       percent: 0,
       state: 'queued',
-    }
-  })
-  void runUploads()
+    })
+    jobs.set(id, { candidate, targetDir, relativePath })
+    pendingIds.push(id)
+  }
+  pump()
 }
-async function runUploads(): Promise<void> {
-  uploadsRunning.value = true
-  let stop = false
-  for (const item of uploadItems.value) {
-    if (item.state !== 'queued') continue
-    if (stop) {
-      item.state = 'skipped'
-      files.delete(item.id)
-      continue
-    }
-    const candidate = files.get(item.id)
-    if (!candidate) continue
-    activeID = item.id
-    controller = new AbortController()
-    item.state = 'uploading'
-    try {
-      await uploadFile(
-        candidate.file,
-        item.path,
-        candidate.existing,
-        (loaded, total) => {
-          item.percent = total ? Math.min(100, Math.round((loaded / total) * 100)) : 0
-          if (loaded >= total) item.state = 'publishing'
-        },
-        controller.signal,
-      )
-      item.percent = 100
-      item.state = 'uploaded'
-    } catch (error) {
-      item.error = error
-      item.state =
-        error instanceof DOMException && error.name === 'AbortError' ? 'cancelled' : 'failed'
-      noteError(error)
-      stop =
-        item.state === 'cancelled' ||
-        (error instanceof ApiError && (error.status === 401 || !!error.failure.code))
-    } finally {
-      files.delete(item.id)
-      controller = null
-      activeID = null
-      uploadRevision.value++
+
+export function cancelUpload(id: string): void {
+  const item = uploadItems.find((entry) => entry.id === id)
+  if (!item) return
+  if (item.state === 'queued') {
+    const index = pendingIds.indexOf(id)
+    if (index >= 0) pendingIds.splice(index, 1)
+    item.state = 'cancelled'
+    return
+  }
+  if (item.state === 'uploading' || item.state === 'publishing') {
+    item.state = 'cancelled'
+    controllers.get(id)?.abort()
+  }
+}
+
+export function retryUpload(id: string): void {
+  const item = uploadItems.find((entry) => entry.id === id)
+  const job = jobs.get(id)
+  if (!item || !job || item.state === 'queued' || item.state === 'uploading' || item.state === 'publishing')
+    return
+  createdDirs.delete(job.targetDir)
+  item.state = 'queued'
+  item.error = undefined
+  item.loaded = 0
+  item.percent = 0
+  pendingIds.push(id)
+  pump()
+}
+
+export function clearFinishedUploads(): void {
+  const keep: UploadItem[] = []
+  for (const item of uploadItems) {
+    if (item.state === 'queued' || item.state === 'uploading' || item.state === 'publishing') {
+      keep.push(item)
+    } else {
+      jobs.delete(item.id)
     }
   }
-  uploadsRunning.value = false
+  uploadItems.splice(0, uploadItems.length, ...keep)
+}
+
+async function runOne(id: string): Promise<void> {
+  const item = uploadItems.find((entry) => entry.id === id)
+  const job = jobs.get(id)
+  if (!item || !job) return
+  if (item.state === 'cancelled' || item.state !== 'queued') return
+
+  const controller = new AbortController()
+  controllers.set(id, controller)
   try {
-    await refreshBuckets()
-  } catch (error) {
-    reportError(error)
+    item.error = undefined
+    await ensureDirectory(job.targetDir)
+    if (controller.signal.aborted || (item.state as UploadState) === 'cancelled') {
+      item.state = 'cancelled'
+      return
+    }
+    item.state = 'uploading'
+    item.percent = 0
+    await uploadFile(
+      job.candidate.file,
+      item.path,
+      job.candidate.existing,
+      (loaded, total) => {
+        item.loaded = loaded
+        item.percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0
+      },
+      controller.signal,
+      Boolean(job.candidate.overwrite),
+    )
+    // Reached only after the server finished segmenting, uploading, and committing.
+    item.percent = 100
+    item.loaded = item.size
+    item.state = 'uploaded'
+    invalidateFolderTree(job.targetDir)
+    uploadRevision.value++
+  } catch (err) {
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      item.state = 'cancelled'
+    } else {
+      item.state = 'failed'
+      item.error = describeError(err)
+    }
+  } finally {
+    controllers.delete(id)
+  }
+}
+
+function pump(): void {
+  if (draining) return
+  draining = true
+  uploadsRunning.value = true
+  void drain()
+}
+
+async function drain(): Promise<void> {
+  try {
+    const active = new Set<Promise<void>>()
+    while (pendingIds.length > 0 || active.size > 0) {
+      while (pendingIds.length > 0 && active.size < MAX_PARALLEL) {
+        const id = pendingIds.shift()!
+        let task: Promise<void>
+        task = runOne(id).finally(() => {
+          active.delete(task)
+        })
+        active.add(task)
+      }
+      if (active.size > 0) await Promise.race(active)
+    }
+  } finally {
+    draining = false
+    uploadsRunning.value = false
+    // A completely finished queue refreshes bucket stats once.
+    refreshBuckets().catch(() => {})
+    // New items enqueued during teardown are picked up immediately.
+    if (pendingIds.length > 0) pump()
   }
 }

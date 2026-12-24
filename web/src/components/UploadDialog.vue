@@ -13,22 +13,26 @@ const files = ref(props.files.map((file, id) => ({ file, id })))
 const overwrite = ref(false)
 const candidates = computed(() =>
   files.value.map(({ file, id }) => {
-    const existing = props.entries.find((entry) => entry.name === file.name)
+    const relative = file.webkitRelativePath || file.name
+    const nested = relative.includes('/')
+    const existing = nested ? undefined : props.entries.find((entry) => entry.name === file.name)
+    const validSegments = relative.split('/').every((segment) => validName(segment))
     const invalid =
-      !validName(file.name) ||
+      !validSegments ||
       !!existing?.isDir ||
-      files.value.filter((item) => item.file.name === file.name).length > 1
-    return { file, existing, invalid, id }
+      files.value.filter((item) => (item.file.webkitRelativePath || item.file.name) === relative).length > 1
+    return { file, relative, nested, existing, invalid, id }
   }),
 )
 const hasConflict = computed(() => candidates.value.some((item) => item.existing && !item.invalid))
+const hasNested = computed(() => candidates.value.some((item) => item.nested))
 const hasInvalid = computed(() => candidates.value.some((item) => item.invalid))
 const total = computed(() => files.value.reduce((sum, item) => sum + item.file.size, 0))
 function start(): void {
   if (!candidates.value.length || hasInvalid.value || (hasConflict.value && !overwrite.value))
     return
   enqueueUploads(
-    candidates.value.map(({ file, existing }) => ({ file, existing })),
+    candidates.value.map(({ file, existing }) => ({ file, existing, overwrite: overwrite.value })),
     props.path,
   )
   emit('close')
@@ -45,7 +49,7 @@ function start(): void {
         <div v-for="item in candidates" :key="item.id" class="upload-review-item">
           <FileUp :size="21" aria-hidden="true" />
           <div>
-            <strong class="break-path">{{ item.file.name }}</strong>
+            <strong class="break-path">{{ item.relative }}</strong>
             <span class="muted small-text">{{ formatSize(item.file.size) }}</span>
             <span v-if="item.invalid" class="field-error">{{ t('invalidUpload') }}</span>
             <span v-else-if="item.existing" class="warning-text small-text">
@@ -55,14 +59,14 @@ function start(): void {
           <button
             type="button"
             class="icon-button"
-            :aria-label="t('removeFromList', { name: item.file.name })"
+            :aria-label="t('removeFromList', { name: item.relative })"
             @click="files = files.filter((file) => file.id !== item.id)"
           >
             <X :size="17" aria-hidden="true" />
           </button>
         </div>
       </div>
-      <label v-if="hasConflict" class="checkbox-label">
+      <label v-if="hasConflict || hasNested" class="checkbox-label">
         <input v-model="overwrite" type="checkbox" />
         {{ t('replaceFiles') }}
       </label>
