@@ -185,6 +185,8 @@ class CloudPlaybackTest {
         compose.onNodeWithText("重命名").performClick()
         compose.onNode(hasSetTextAction() and hasText("名称")).performTextReplacement("renamed.txt")
         compose.onNodeWithText("保存").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodes(hasSetTextAction() and hasText("名称")).fetchSemanticsNodes().isEmpty() }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("hello fixture").fetchSemanticsNodes().isEmpty() }
         awaitText("renamed.txt")
         compose.onNodeWithText("hello fixture").assertDoesNotExist()
         capture("rename-closes-old-preview")
@@ -200,6 +202,8 @@ class CloudPlaybackTest {
         capture("nested-directory-picker")
         compose.onNodeWithText("移动到此处").performClick()
         compose.onNodeWithText("保存").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodes(hasSetTextAction() and hasText("名称")).fetchSemanticsNodes().isEmpty() }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("hello fixture").fetchSemanticsNodes().isEmpty() }
         awaitText("destination")
         compose.onNodeWithText("hello fixture").assertDoesNotExist()
         compose.onNodeWithText("destination").performClick()

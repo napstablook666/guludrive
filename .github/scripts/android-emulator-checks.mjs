@@ -59,7 +59,8 @@ const tests = spawnSync('gradle', [
 ], { stdio: 'inherit' });
 // Collect while emulator-runner still owns a running device, even if tests fail.
 // Individual tests save screenshots before their Activity closes and in @After.
-const screenshots = spawnSync('adb', [
+const liveOnly = process.env.GULUDRIVE_LIVE_UI_ONLY === 'true';
+const screenshots = liveOnly ? { status: 0 } : spawnSync('adb', [
   'pull', '/sdcard/Android/data/com.guludrive.android.debug/files/cloud-evidence', evidence,
 ], { stdio: 'inherit' });
 const liveEvidence = spawnSync('adb', [
@@ -73,10 +74,11 @@ capture('adb', ['shell', 'dumpsys', 'media.metrics'], 'media-metrics.txt');
 writeFileSync(resolve(evidence, 'execution.json'), JSON.stringify({
   instrumentationExitCode: tests.status,
   instrumentationError: tests.error?.message,
-  interactionEvidenceCopied: screenshots.status === 0,
+  interactionEvidenceCopied: liveOnly ? null : screenshots.status === 0,
   liveUiEvidenceCopied: !liveEnabled || liveEvidence.status === 0,
 }, null, 2));
 
 if (tests.error) console.error(tests.error);
 process.exitCode = tests.status ?? 1;
-if (process.exitCode === 0 && screenshots.status !== 0) process.exitCode = 1;
+if (process.exitCode === 0 && !liveOnly && screenshots.status !== 0) process.exitCode = 1;
+if (process.exitCode === 0 && liveEnabled && liveEvidence.status !== 0) process.exitCode = 1;
