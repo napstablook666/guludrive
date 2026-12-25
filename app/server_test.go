@@ -2181,6 +2181,8 @@ type smokeWrite struct {
 	fs   *smokeFS
 	path string
 	opts core.WriteOptions
+	queuedID      int64
+	queuedVersion int64
 }
 
 func (w *smokeWrite) Abort() error { w.fs.aborts.Add(1); return nil }
@@ -2195,11 +2197,14 @@ func (w *smokeWrite) Commit(ctx context.Context) (core.Entry, error) {
 	if (w.opts.IfNoneMatch && exists) || (w.opts.ExpectedID != nil && (!exists || old.entry.ID != *w.opts.ExpectedID || old.entry.Version != *w.opts.ExpectedVersion)) {
 		return core.Entry{}, core.ErrPrecondition
 	}
-	id, version := w.fs.nextID, int64(1)
-	if exists {
-		id, version = old.entry.ID, old.entry.Version+1
-	} else {
-		w.fs.nextID++
+	id, version := w.queuedID, w.queuedVersion
+	if id == 0 {
+		if exists {
+			id, version = old.entry.ID, old.entry.Version+1
+		} else {
+			id, version = w.fs.nextID, 1
+			w.fs.nextID++
+		}
 	}
 	entry := core.Entry{ID: id, Path: w.path, Name: path.Base(w.path), Size: int64(w.Len()), Version: version, ModTime: time.Now(), ContentType: w.opts.ContentType}
 	w.fs.files[w.path] = smokeFile{entry: entry, data: bytes.Clone(w.Bytes())}
@@ -2298,6 +2303,7 @@ func (w *queuedSmokeWrite) CommitAsync(context.Context) (core.Entry, string, err
 	} else {
 		w.owner.nextID++
 	}
+	base.queuedID, base.queuedVersion = id, version
 	entry := core.Entry{ID: id, Path: base.path, Name: path.Base(base.path), Size: int64(base.Len()), Version: version, ModTime: time.Now(), ContentType: base.opts.ContentType}
 	if w.owner.pending == nil {
 		w.owner.pending = make(map[string]smokeFile)
