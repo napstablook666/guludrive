@@ -71,6 +71,16 @@ func (s *Server) existing(ctx context.Context, p string, opts webdav.CreateOptio
 	return entry, err
 }
 
+// Keep the local PUT stage separate from the provider's operation and stage.
+// Only fixed labels and byte counts cross the API boundary, never err.Error().
+type uploadError struct {
+	error
+	stage   string
+	written int64
+}
+
+func (e *uploadError) Unwrap() error { return e.error }
+
 // putFile keeps the existing synchronous API contract. DAV may instead request
 // a queued commit after the complete bounded request body has been spooled.
 func (s *Server) putFile(ctx context.Context, p string, body io.ReadCloser, options core.WriteOptions, conditions webdav.CreateOptions) (core.Entry, bool, error) {
@@ -83,25 +93,32 @@ func (s *Server) putDAVFile(ctx context.Context, p string, body io.ReadCloser, o
 
 func (s *Server) putFileMode(ctx context.Context, p string, body io.ReadCloser, options core.WriteOptions, conditions webdav.CreateOptions, asynchronous bool, meta *davRequest) (core.Entry, bool, error) {
 	defer body.Close()
-	if p == "/" || path.Dir(p) == "/" || options.ExpectedLength < -1 {
-		return core.Entry{}, false, core.ErrInvalid
-	}
-	if options.ExpectedLength > s.maxFile {
-		return core.Entry{}, false, &http.MaxBytesError{Limit: s.maxFile}
-	}
-	entry, exists, err := s.stat(ctx, p)
-	if err == nil {
-		err = checkConditions(entry, exists, conditions)
-	}
-	if err != nil {
+	var written int64
+	fail := func(stage string, err error) (core.Entry, bool, error) {
+		if !asynchronous {
+			err = &uploadError{err, stage, written}
+		}
 		return core.Entry{}, false, err
 	}
+	if p == "/" || path.Dir(p) == "/" || options.ExpectedLength < -1 {
+		return fail("target", core.ErrInvalid)
+	}
+	if options.ExpectedLength > s.maxFile {
+		return fail("size_limit", &http.MaxBytesError{Limit: s.maxFile})
+	}
+	entry, exists, err := s.stat(ctx, p)
+	if err != nil {
+		return fail("stat", err)
+	}
+	if err = checkConditions(entry, exists, conditions); err != nil {
+		return fail("preconditions", err)
+	}
 	if exists && entry.IsDir {
-		return core.Entry{}, false, core.ErrIsDir
+		return fail("target", core.ErrIsDir)
 	}
 	if options.ContentType != "" {
 		if _, _, err = mime.ParseMediaType(options.ContentType); err != nil {
-			return core.Entry{}, false, core.ErrInvalid
+			return fail("content_type", core.ErrInvalid)
 		}
 	}
 	options.IfNoneMatch = !exists
@@ -122,7 +139,7 @@ func (s *Server) putFileMode(ctx context.Context, p string, body io.ReadCloser, 
 		session, err = s.fs.BeginWrite(ctx, p, options)
 	}
 	if err != nil {
-		return core.Entry{}, false, err
+		return fail("begin_write", err)
 	}
 	defer session.Abort()
 	var input io.Reader = &contextReader{ctx, body}
@@ -131,21 +148,21 @@ func (s *Server) putFileMode(ctx context.Context, p string, body io.ReadCloser, 
 	if s.maxFile < math.MaxInt64 {
 		input = io.LimitReader(input, s.maxFile+1)
 	}
-	n, err := io.Copy(session, input)
-	if err == nil && n > s.maxFile {
+	written, err = io.Copy(session, input)
+	if err == nil && written > s.maxFile {
 		err = &http.MaxBytesError{Limit: s.maxFile}
 	}
-	if err == nil && options.ExpectedLength >= 0 && n != options.ExpectedLength {
+	if err == nil && options.ExpectedLength >= 0 && written != options.ExpectedLength {
 		err = io.ErrUnexpectedEOF
 	}
-	if err != nil && durableQueue && options.ExpectedLength >= 0 && n == options.ExpectedLength && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	if err != nil && durableQueue && options.ExpectedLength >= 0 && written == options.ExpectedLength && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		err = nil
 	}
 	if err == nil && !durableQueue {
 		err = ctx.Err()
 	}
 	if err != nil {
-		return core.Entry{}, false, err
+		return fail("write_body", err)
 	}
 	if asynchronous {
 		commitCtx := ctx
@@ -176,6 +193,9 @@ func (s *Server) putFileMode(ctx context.Context, p string, body io.ReadCloser, 
 		}
 	}
 	entry, err = session.Commit(ctx)
+	if err != nil && !asynchronous {
+		err = &uploadError{err, "commit", written}
+	}
 	return entry, !exists, err
 }
 
@@ -290,12 +310,13 @@ func (s *Server) mkdir(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	p, err := queryPath(r)
-	conditions, conditionErr := requestConditions(r)
-	if err == nil {
-		err = conditionErr
-	}
 	if err != nil {
-		apiFailure(w, err)
+		apiFailure(w, &uploadError{err, "query_path", 0})
+		return
+	}
+	conditions, err := requestConditions(r)
+	if err != nil {
+		apiFailure(w, &uploadError{err, "preconditions", 0})
 		return
 	}
 	body := r.Body

@@ -14,6 +14,7 @@ import SettingsView from './views/SettingsView.vue'
 import { t } from './lib/i18n'
 import { reportError, uncertainOutcome } from './state/feedback'
 import { route } from './state/navigation'
+import { clearUploadLog } from './state/uploadLog'
 import {
   authenticated, refreshStatus, restoreError, restoreSession, restoring, status,
 } from './state/session'
@@ -50,6 +51,7 @@ watch(authenticated, (ready) => {
   if (ready) void refresh()
   else {
     clearWorkspace()
+    clearUploadLog()
     menuOpen.value = false
   }
 })

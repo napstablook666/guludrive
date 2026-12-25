@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -244,8 +245,25 @@ func apiFailure(w http.ResponseWriter, err error) {
 		body = map[string]any{"error": "Remote operation failed", "code": "remote_operation_failed", "message": remote.Error()}
 	default:
 		status = errorStatus(err)
-		writeJSON(w, status, map[string]string{"error": http.StatusText(status)})
-		return
+		body = map[string]any{"error": http.StatusText(status)}
+	}
+	var upload *uploadError
+	if errors.As(err, &upload) {
+		body["uploadStage"], body["writtenBytes"] = upload.stage, upload.written
+		switch {
+		case errors.Is(err, io.ErrUnexpectedEOF):
+			body["uploadCause"] = "unexpected_eof"
+		case errors.Is(err, core.ErrInvalid):
+			body["uploadCause"] = "invalid_argument"
+		case errors.Is(err, syscall.ENOSPC):
+			body["uploadCause"] = "no_space"
+		case errors.Is(err, syscall.EACCES):
+			body["uploadCause"] = "permission_denied"
+		case errors.Is(err, context.DeadlineExceeded):
+			body["uploadCause"] = "deadline_exceeded"
+		case errors.Is(err, context.Canceled):
+			body["uploadCause"] = "cancelled"
+		}
 	}
 	if remote != nil {
 		diagnostic := remote.Safe()

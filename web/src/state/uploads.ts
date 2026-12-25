@@ -5,6 +5,7 @@ import { uploadFile } from '../api/upload.ts'
 import { joinPath, parentPath } from '../lib/paths.ts'
 import { describeError } from './feedback.ts'
 import { invalidateFolderTree } from './navigation.ts'
+import { startUploadLog } from './uploadLog.ts'
 import { refreshBuckets } from './workspace.ts'
 
 export interface UploadCandidate {
@@ -37,6 +38,7 @@ interface UploadJob {
   candidate: UploadCandidate
   baseDir: string
   subDir: string
+  attempts: number
 }
 
 export const uploadItems = reactive<UploadItem[]>([])
@@ -108,7 +110,7 @@ export function enqueueUploads(candidates: UploadCandidate[], baseDir: string): 
       percent: 0,
       state: 'queued',
     })
-    jobs.set(id, { candidate, baseDir, subDir })
+    jobs.set(id, { candidate, baseDir, subDir, attempts: 0 })
     pendingIds.push(id)
   }
   pump()
@@ -163,37 +165,49 @@ async function runOne(id: string): Promise<void> {
 
   const controller = new AbortController()
   controllers.set(id, controller)
+  const { file, existing, overwrite } = job.candidate
+  const log = startUploadLog(job.baseDir, {
+    id, file, attempt: ++job.attempts,
+    condition: existing ? 'if_match' : overwrite ? 'overwrite' : 'if_none_match',
+  })
   try {
     item.error = undefined
     await ensureSubdirectories(job.baseDir, job.subDir)
     if (controller.signal.aborted || (item.state as UploadState) === 'cancelled') {
       item.state = 'cancelled'
+      log.finish('cancelled')
       return
     }
     item.state = 'uploading'
     item.percent = 0
+    log.beginPut()
     await uploadFile(
-      job.candidate.file,
+      file,
       item.path,
-      job.candidate.existing,
+      existing,
       (loaded, total) => {
+        log.progress(loaded)
+        if (loaded === file.size) item.state = 'publishing'
         item.loaded = loaded
         item.percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0
       },
       controller.signal,
-      Boolean(job.candidate.overwrite),
+      Boolean(overwrite),
     )
     // Reached only after the server finished segmenting, uploading, and committing.
     item.percent = 100
     item.loaded = item.size
     item.state = 'uploaded'
+    log.finish('uploaded')
     invalidateFolderTree(parentPath(item.path))
     uploadRevision.value++
   } catch (err) {
     if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       item.state = 'cancelled'
+      log.finish('cancelled')
     } else {
       item.state = 'failed'
+      log.finish('failed', err)
       item.error = describeError(err)
     }
   } finally {

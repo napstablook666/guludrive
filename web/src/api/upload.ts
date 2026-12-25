@@ -1,4 +1,4 @@
-import { etag, pathURL, responseError, sessionGeneration } from './client.ts'
+import { ApiError, etag, pathURL, responseError, sessionGeneration } from './client.ts'
 import type { Entry } from './models.ts'
 
 export function uploadFile(
@@ -23,6 +23,7 @@ export function uploadFile(
     // The server segments it into carriers and publishes atomically.
     xhr.upload.onprogress = (event) =>
       progress(event.loaded, event.lengthComputable ? event.total : file.size)
+    xhr.upload.onload = () => progress(file.size, file.size)
     xhr.onload = () => {
       clean()
       let body: unknown = null
@@ -32,9 +33,9 @@ export function uploadFile(
         /* Ignore arbitrary/non-JSON error bodies. */
       }
       if (xhr.status < 200 || xhr.status >= 300) reject(responseError(xhr.status, body, generation))
-      else if (body && typeof body === 'object' && 'entry' in body)
-        resolve((body as { entry: Entry }).entry)
-      else reject(new Error('invalid_response'))
+      else if (body && typeof body === 'object' && 'entry' in body && body.entry && typeof body.entry === 'object')
+        resolve(body.entry as Entry)
+      else reject(new ApiError(xhr.status, { code: 'invalid_response' }))
     }
     xhr.onerror = () => {
       clean()

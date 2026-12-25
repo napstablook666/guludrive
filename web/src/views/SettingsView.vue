@@ -5,6 +5,7 @@ import BaseDialog from '../components/BaseDialog.vue'
 import CopyField from '../components/CopyField.vue'
 import ErrorBanner from '../components/ErrorBanner.vue'
 import UploadSettingsCard from '../components/UploadSettingsCard.vue'
+import UploadLog from '../components/UploadLog.vue'
 import { t, type MessageKey } from '../lib/i18n'
 import { describeError, noteError, notify } from '../state/feedback'
 import { language, theme, type Language, type Theme } from '../state/preferences'
@@ -163,6 +164,7 @@ async function logout(): Promise<void> {
         </h2>
         <CopyField :label="t('serverAddress')" :value="serverAddress" />
         <CopyField :label="t('webdavAddress')" :value="davAddress" />
+        <UploadLog />
       </section>
       <section class="settings-card download-card">
         <h2>

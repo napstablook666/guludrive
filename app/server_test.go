@@ -504,6 +504,39 @@ func TestGoogleFailureKeepsSession(t *testing.T) {
 	}
 }
 
+func TestUploadFailureDiagnostics(t *testing.T) {
+	s := &Server{fs: &smokeFS{files: map[string]smokeFile{}}, maxFile: 16}
+	for _, tc := range []struct {
+		path, contentType string
+		length            int64
+		status            int
+		stage, cause      string
+		written           int64
+	}{
+		{"", "", 3, 400, "query_path", "invalid_argument", 0},
+		{"/private", "", 3, 400, "target", "invalid_argument", 0},
+		{"/private/file", "bad type", 3, 400, "content_type", "invalid_argument", 0},
+		{"/private/file", "", 17, 413, "size_limit", "", 0},
+		{"/private/file", "", 5, 400, "write_body", "unexpected_eof", 3},
+	} {
+		r := httptest.NewRequest(http.MethodPut, "/api/files?path="+url.QueryEscape(tc.path), strings.NewReader("abc"))
+		r.ContentLength = tc.length
+		r.Header.Set("Content-Type", tc.contentType)
+		w := httptest.NewRecorder()
+		s.api(w, r)
+		var failure struct {
+			UploadStage  string
+			UploadCause  string
+			WrittenBytes *int64
+		}
+		if json.Unmarshal(w.Body.Bytes(), &failure) != nil || w.Code != tc.status ||
+			failure.UploadStage != tc.stage || failure.UploadCause != tc.cause ||
+			failure.WrittenBytes == nil || *failure.WrittenBytes != tc.written || strings.Contains(w.Body.String(), "private") {
+			t.Fatalf("%s: HTTP %d %s", tc.stage, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestRemoteFailureDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		upstream, status    int
@@ -519,10 +552,13 @@ func TestRemoteFailureDiagnostics(t *testing.T) {
 			remote.BodyFormat, remote.RPCCode, remote.ErrorReason, remote.ViolationFields = "protobuf", 3, "SERVICE_DISABLED", []string{"4"}
 		}
 		w := httptest.NewRecorder()
-		apiFailure(w, remote)
+		apiFailure(w, &uploadError{remote, "commit", 1700000})
 		var diagnostic map[string]any
 		if json.Unmarshal(w.Body.Bytes(), &diagnostic) != nil || w.Code != tc.status || diagnostic["code"] != tc.code || diagnostic["operation"] != "create_album" || diagnostic["stage"] != tc.stage || diagnostic["upstreamStatus"] != float64(tc.upstream) || diagnostic["reason"] != tc.reason {
 			t.Fatalf("structured remote diagnostic: HTTP %d %s", w.Code, w.Body.String())
+		}
+		if diagnostic["uploadStage"] != "commit" || diagnostic["writtenBytes"] != float64(1700000) {
+			t.Fatal("lost local upload diagnostics on remote failure")
 		}
 		if tc.upstream == 400 {
 			fields, ok := diagnostic["violationFields"].([]any)

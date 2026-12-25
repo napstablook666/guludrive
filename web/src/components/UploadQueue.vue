@@ -2,6 +2,7 @@
 import { ChevronDown, ChevronUp, RotateCw, Upload, X } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import { formatSize, t } from '../lib/i18n'
+import UploadLog from './UploadLog.vue'
 import {
   cancelUpload,
   clearFinishedUploads,
@@ -43,15 +44,7 @@ const failedCount = computed(() => uploadItems.filter((item) => item.state === '
             <template v-if="item.state === 'uploading' || item.state === 'publishing'">
               {{ item.percent }}% ·
             </template>
-            {{
-              t(
-                item.state === 'cancelled'
-                  ? 'uploadCancelled'
-                  : item.state === 'failed'
-                    ? 'uploadFailed'
-                    : item.state,
-              )
-            }}
+            {{ t(item.state === 'cancelled' ? 'uploadCancelled' : item.state) }}
           </span>
           <button
             v-if="item.state === 'failed' || item.state === 'cancelled'"
@@ -84,5 +77,6 @@ const failedCount = computed(() => uploadItems.filter((item) => item.state === '
         <p v-if="item.error" class="field-error">{{ item.error }}</p>
       </div>
     </div>
+    <UploadLog v-if="!collapsed" />
   </section>
 </template>

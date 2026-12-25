@@ -318,7 +318,10 @@ select { padding-right: 30px; }
 .upload-item-top { display: flex; align-items: center; gap: 10px; font-size: 12px; }
 .upload-item-top > span:first-child { flex: 1; }
 .upload-item-top > .muted { font-size: 11px; }
-.upload-item .field-error { font-size: 11px; margin: 6px 0 0; }
+.upload-item .field-error { margin: 6px 0 0; }
+.upload-log-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.upload-queue > .upload-log-actions { border-top: 1px solid var(--outline); padding: 8px 12px; justify-content: space-between; }
+.upload-log-actions .upload-log-text { height: min(40dvh, 320px); font: 13px/1.6 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; resize: vertical; }
 progress { display: block; width: 100%; height: 5px; margin-top: 9px; accent-color: var(--primary); border: 0; border-radius: var(--radius-control); overflow: hidden; background: var(--variant); }
 progress::-webkit-progress-bar { background: var(--variant); }
 progress::-webkit-progress-value { background: var(--primary); }

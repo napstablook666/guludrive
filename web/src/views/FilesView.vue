@@ -49,6 +49,7 @@ import { invalidateFolderTree, navigate, route, routeURL } from '../state/naviga
 import { describeError, notify, reportError } from '../state/feedback'
 import { googleReady, refreshBuckets } from '../state/workspace'
 import { uploadRevision } from '../state/uploads'
+import { startUploadLog } from '../state/uploadLog'
 
 type SortKey = 'name' | 'size' | 'modified'
 type FilterKind = 'all' | 'image' | 'video' | 'audio' | 'text'
@@ -318,10 +319,12 @@ async function prepareUpload(files: File[]): Promise<void> {
     return
   }
   preparingUpload.value = true
+  const log = startUploadLog(currentPath.value, files.length)
   try {
     uploadEntries.value = (await api.list(currentPath.value)).entries
     uploadFiles.value = files
   } catch (err) {
+    log.finish('failed', err)
     reportError(err)
   } finally {
     preparingUpload.value = false
