@@ -26,7 +26,7 @@ func (s *Store) BeginUpload(ctx context.Context, p string, options core.WriteOpt
 	if options.ExpectedLength < 0 || options.ExpectedLength > s.cfg.MaxFileSize {
 		return core.UploadTask{}, core.ErrInvalid
 	}
-	w, err := s.beginWrite(ctx, p, options, true, false)
+	w, err := s.beginWrite(ctx, p, options, true, true)
 	if err != nil {
 		return core.UploadTask{}, err
 	}
@@ -219,7 +219,7 @@ FROM jobs j JOIN upload_sessions u ON u.job=j.id WHERE j.id=? AND j.kind='write'
 		options.ExpectedID, options.ExpectedVersion = &expectedID, &expectedVersion
 	}
 	sessionCtx, cancel := context.WithCancel(s.ctx)
-	w := &writeSession{s: s, id: id, p: p, bucketID: bucket.ID, f: f, opts: options, count: info.Size(), ctx: sessionCtx, cancel: cancel, resumable: true}
+	w := &writeSession{s: s, id: id, p: p, bucketID: bucket.ID, f: f, opts: options, count: info.Size(), ctx: sessionCtx, cancel: cancel, resumable: true, durable: true}
 	s.stateMu.Lock()
 	if s.closed {
 		s.stateMu.Unlock()

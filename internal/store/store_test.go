@@ -376,6 +376,105 @@ func emptySpool(t *testing.T, s *Store) {
 	}
 }
 
+func TestCommitAsyncVisibleBeforeBackendPublication(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		testQueuedVisibility(t, false)
+	})
+	t.Run("overwrite", func(t *testing.T) {
+		testQueuedVisibility(t, true)
+	})
+}
+
+func testQueuedVisibility(t *testing.T, overwrite bool) {
+	t.Helper()
+	s, backend := newTestStore(t)
+	neighbor := writer(t, s, "/bucket/z.bin", "neighbor")
+	if _, err := neighbor.Commit(context.Background()); err != nil {
+		t.Fatal("seed neighboring file", err)
+	}
+	if overwrite {
+		w := writer(t, s, "/bucket/queued.bin", "old payload")
+		if _, err := w.Commit(context.Background()); err != nil {
+			t.Fatal("seed existing file", err)
+		}
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	backend.mu.Lock()
+	backend.uploadErr = func(core.UploadRequest) error {
+		startOnce.Do(func() { close(started) })
+		<-release
+		return nil
+	}
+	backend.mu.Unlock()
+
+	want := "queued payload"
+	w, err := s.BeginQueuedWrite(context.Background(), "/bucket/queued.bin", core.WriteOptions{ExpectedLength: int64(len(want))})
+	if err != nil {
+		t.Fatal("begin queued write", err)
+	}
+	t.Cleanup(func() { _ = w.Abort() })
+	if _, err = io.WriteString(w, want); err != nil {
+		t.Fatal("write queued payload", err)
+	}
+	queued := w
+	_, id, err := queued.CommitAsync(context.Background())
+	if err != nil || !validUploadID(id) {
+		t.Fatal("queue upload", id, err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background worker did not reach backend publication")
+	}
+
+	pending, err := s.Stat(context.Background(), "/bucket/queued.bin")
+	if err != nil || pending.Size != int64(len(want)) || pending.ETag() == "" {
+		t.Fatalf("queued file is not visible: entry=%+v err=%v", pending, err)
+	}
+	children, err := s.ReadDir(context.Background(), "/bucket")
+	if err != nil {
+		t.Fatal("list queued file", err)
+	}
+	for i := 1; i < len(children); i++ {
+		if children[i-1].Name > children[i].Name {
+			t.Fatalf("directory listing is not name-sorted: %q before %q", children[i-1].Name, children[i].Name)
+		}
+	}
+	found := false
+	for _, child := range children {
+		if child.Path == pending.Path && child.ETag() == pending.ETag() {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("directory listing omitted queued file metadata")
+	}
+	reader, opened, err := s.Open(context.Background(), "/bucket/queued.bin")
+	if err != nil {
+		t.Fatal("open queued file", err)
+	}
+	data, readErr := io.ReadAll(reader)
+	closeErr := reader.Close()
+	if readErr != nil || closeErr != nil || string(data) != want || opened.ETag() != pending.ETag() {
+		t.Fatalf("queued read: data=%q entry=%+v readErr=%v closeErr=%v", data, opened, readErr, closeErr)
+	}
+
+	unblock()
+	waitForUploadState(t, s, id, "published")
+	published, err := s.Stat(context.Background(), "/bucket/queued.bin")
+	if err != nil || published.ETag() != pending.ETag() {
+		t.Fatalf("publication changed queued validator: pending=%q published=%q err=%v", pending.ETag(), published.ETag(), err)
+	}
+	if got := get(t, s, "/bucket/queued.bin"); got != want {
+		t.Fatalf("published payload %q, want %q", got, want)
+	}
+}
+
 func TestCommitAsyncReturnsBeforeBackendPublication(t *testing.T) {
 	s, backend := newTestStore(t)
 	started := make(chan struct{})
@@ -406,8 +505,9 @@ func TestCommitAsyncReturnsBeforeBackendPublication(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("background worker did not start backend publication")
 	}
-	if _, err = s.Stat(context.Background(), "/bucket/queued.bin"); !errors.Is(err, core.ErrNotFound) {
-		t.Fatal("unpublished upload became visible", err)
+	pending, err := s.Stat(context.Background(), "/bucket/queued.bin")
+	if err != nil || pending.Size != int64(len("durable payload")) || pending.ETag() == "" {
+		t.Fatalf("unpublished upload is not visible: entry=%+v err=%v", pending, err)
 	}
 	unblock()
 	waitForUploadState(t, s, id, "published")
@@ -520,7 +620,7 @@ func TestWorkerDoesNotRetryUncertainMutation(t *testing.T) {
 
 
 func TestResumableUploadSurvivesStoreRestart(t *testing.T) {
-	s, _ := newTestStore(t)
+	s, backend := newTestStore(t)
 	ctx := context.Background()
 	task, err := s.BeginUpload(ctx, "/bucket/resumed.bin", core.WriteOptions{ExpectedLength: 6})
 	if err != nil || task.State != "receiving" || task.Offset != 0 {
@@ -543,11 +643,61 @@ func TestResumableUploadSurvivesStoreRestart(t *testing.T) {
 	if err != nil || task.Offset != 6 {
 		t.Fatal("persist resumed upload chunk", task, err)
 	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	backend.mu.Lock()
+	backend.uploadErr = func(core.UploadRequest) error {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		return nil
+	}
+	backend.mu.Unlock()
+	s = reopen(t, s)
 	task, err = s.CompleteUpload(ctx, task.ID)
 	if err != nil || task.State == "receiving" {
 		t.Fatal("queue completed upload", task, err)
 	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("resumed queued upload did not reach backend")
+	}
+	pending, err := s.Stat(ctx, "/bucket/resumed.bin")
+	if err != nil || pending.Size != 6 || pending.ETag() == "" {
+		t.Fatalf("resumed queued file is not visible: entry=%+v err=%v", pending, err)
+	}
+	children, err := s.ReadDir(ctx, "/bucket")
+	if err != nil {
+		t.Fatal("list resumed queued file", err)
+	}
+	found := false
+	for _, child := range children {
+		if child.Path == pending.Path && child.ETag() == pending.ETag() {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("directory listing omitted resumed queued file")
+	}
+	reader, opened, err := s.Open(ctx, "/bucket/resumed.bin")
+	if err != nil {
+		t.Fatal("open resumed queued file", err)
+	}
+	data, readErr := io.ReadAll(reader)
+	closeErr := reader.Close()
+	if readErr != nil || closeErr != nil || string(data) != "abcdef" || opened.ETag() != pending.ETag() {
+		t.Fatalf("read resumed queued file: data=%q entry=%+v readErr=%v closeErr=%v", data, opened, readErr, closeErr)
+	}
+	unblock()
 	waitForUploadState(t, s, task.ID, "published")
+	published, err := s.Stat(ctx, "/bucket/resumed.bin")
+	if err != nil || published.ETag() != pending.ETag() {
+		t.Fatalf("resumed publication changed ETag: pending=%q published=%q err=%v", pending.ETag(), published.ETag(), err)
+	}
 	if got := get(t, s, "/bucket/resumed.bin"); got != "abcdef" {
 		t.Fatalf("resumed payload %q", got)
 	}

@@ -175,6 +175,7 @@ type intent struct {
 	ct                          string
 	mtime                       int64
 	object                      sql.NullInt64
+	durable                     bool
 }
 
 func (s *Store) intent(ctx context.Context, id string) (intent, error) {
@@ -183,9 +184,10 @@ func (s *Store) intent(ctx context.Context, id string) (intent, error) {
 
 func (s *Store) intentIn(ctx context.Context, q queryer, id string) (intent, error) {
 	j := intent{id: id}
-	e := q.QueryRowContext(ctx, `SELECT path,state,spool,carrier,format,sha1,size,off,length,album,account,expected_id,expected_version,content_type,mtime,object FROM jobs WHERE id=?`, id).Scan(&j.p, &j.state, &j.spool, &j.carrier.Path, &j.carrier.Format, &j.carrier.SHA1, &j.carrier.Size, &j.carrier.PayloadOffset, &j.carrier.PayloadSize, &j.album.ID, &j.album.AccountID, &j.expectedID, &j.expectedVersion, &j.ct, &j.mtime, &j.object)
+	e := q.QueryRowContext(ctx, `SELECT path,state,spool,carrier,format,sha1,size,off,length,album,account,expected_id,expected_version,content_type,mtime,object,durable FROM jobs WHERE id=?`, id).Scan(&j.p, &j.state, &j.spool, &j.carrier.Path, &j.carrier.Format, &j.carrier.SHA1, &j.carrier.Size, &j.carrier.PayloadOffset, &j.carrier.PayloadSize, &j.album.ID, &j.album.AccountID, &j.expectedID, &j.expectedVersion, &j.ct, &j.mtime, &j.object, &j.durable)
 	return j, e
 }
+
 
 func (s *Store) failJob(id string, err error) {
 	var state string
@@ -213,6 +215,32 @@ func (s *Store) failJob(id string, err error) {
 	s.setJob(context.Background(), id, next, safeError(err, "commit").Error())
 }
 
+func (s *Store) removePendingPlaceholder(j intent) {
+	if !j.durable || j.expectedID != 0 || !j.object.Valid {
+		return
+	}
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	n, err := lookup(ctx, tx, j.p)
+	if errors.Is(err, core.ErrNotFound) {
+		return
+	}
+	if err != nil || !n.object.Valid || n.object.Int64 != j.object.Int64 {
+		return
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM entries WHERE id=? AND object=?`, n.ID, j.object.Int64); err != nil {
+		return
+	}
+	if err = touchAncestors(ctx, tx, n.parent); err != nil {
+		return
+	}
+	_ = tx.Commit()
+}
+
 func (s *Store) cleanupJob(id string) {
 	j, err := s.intent(context.Background(), id)
 	if err != nil {
@@ -220,6 +248,9 @@ func (s *Store) cleanupJob(id string) {
 	}
 	switch j.state {
 	case "published", "aborted", "failed", "conflict", "uncertain":
+		if j.state != "published" {
+			s.removePendingPlaceholder(j)
+		}
 		first, err := s.partPath(id, 0)
 		if err != nil {
 			return
@@ -268,8 +299,13 @@ func (s *Store) publish(ctx context.Context, j intent) (core.Entry, error) {
 	}
 	defer tx.Rollback()
 	old, e := lookup(ctx, tx, j.p)
+	wasPlaceholder := false
 	if j.expectedID == 0 {
-		if !errors.Is(e, core.ErrNotFound) {
+		if errors.Is(e, core.ErrNotFound) {
+			// A new queued write has no namespace entry yet.
+		} else if e == nil && j.durable && j.object.Valid && old.object.Valid && old.object.Int64 == j.object.Int64 {
+			wasPlaceholder = true
+		} else {
 			return core.Entry{}, core.ErrConflict
 		}
 	} else if e != nil || old.ID != j.expectedID || old.Version != j.expectedVersion {
@@ -297,7 +333,9 @@ func (s *Store) publish(ctx context.Context, j intent) (core.Entry, error) {
 	if _, e = tx.ExecContext(ctx, `UPDATE objects SET state='live' WHERE id=? AND state IN ('staging','live')`, o.id); e != nil {
 		return core.Entry{}, e
 	}
-	if j.expectedID == 0 {
+	if j.expectedID == 0 && wasPlaceholder {
+		_, e = tx.ExecContext(ctx, `UPDATE entries SET size=?,mtime=?,content_type=? WHERE id=? AND object=?`, j.carrier.PayloadSize, j.mtime, j.ct, old.ID, j.object.Int64)
+	} else if j.expectedID == 0 {
 		_, e = tx.ExecContext(ctx, `INSERT INTO entries(parent,name,dir,object,size,mtime,content_type) VALUES(?,?,0,?,?,?,?)`, parent.ID, path.Base(j.p), j.object.Int64, j.carrier.PayloadSize, j.mtime, j.ct)
 	} else {
 		_, e = tx.ExecContext(ctx, `UPDATE entries SET object=?,size=?,mtime=?,content_type=?,version=version+1 WHERE id=?`, j.object.Int64, j.carrier.PayloadSize, j.mtime, j.ct, j.expectedID)

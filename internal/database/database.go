@@ -20,7 +20,7 @@ import (
 
 // Open opens dataDir/store.db for the service owner. The caller must already
 // hold the instance lock and keep the returned database open until all borrowers
-// have closed. Only a new empty database or the current schema is accepted.
+// have closed. Empty databases and supported older schemas are initialized atomically.
 func Open(ctx context.Context, dataDir string) (*sql.DB, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -93,7 +93,7 @@ func Open(ctx context.Context, dataDir string) (*sql.DB, error) {
 		if populated {
 			return nil, errors.New("database: unsupported non-empty schema version 0")
 		}
-	case 3, 4:
+	case 3, 4, 5:
 	default:
 		return nil, fmt.Errorf("database: unsupported schema version %d", version)
 	}
@@ -123,9 +123,8 @@ func restrictFiles(name string) error {
 	return nil
 }
 
-// Initialize atomically initializes an empty database or upgrades schema version 3.
+// Initialize atomically initializes an empty database or upgrades schema versions 3 and 4.
 // Existing records, IDs and timestamps are retained. It never reads files or
-// starts work.
 func Initialize(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return errors.New("database: database is required")
@@ -139,7 +138,7 @@ func Initialize(ctx context.Context, db *sql.DB) error {
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != 0 && version != 3 && version != 4 {
+	if version != 0 && version != 3 && version != 4 && version != 5 {
 		return fmt.Errorf("database: unsupported schema version %d", version)
 	}
 	if version == 0 {
@@ -169,7 +168,7 @@ func Initialize(ctx context.Context, db *sql.DB) error {
  format TEXT NOT NULL DEFAULT '', sha1 TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, off INTEGER NOT NULL DEFAULT 0, length INTEGER NOT NULL DEFAULT 0,
  album TEXT NOT NULL DEFAULT '', account TEXT NOT NULL DEFAULT '', expected_id INTEGER NOT NULL DEFAULT 0, expected_version INTEGER NOT NULL DEFAULT 0,
  content_type TEXT NOT NULL DEFAULT '', mtime INTEGER NOT NULL DEFAULT 0, object INTEGER REFERENCES objects(id),
- remote TEXT NOT NULL DEFAULT '', remote_account TEXT NOT NULL DEFAULT '', remote_sha1 TEXT NOT NULL DEFAULT '', remote_dedup TEXT NOT NULL DEFAULT '', remote_size INTEGER NOT NULL DEFAULT 0);
+ remote TEXT NOT NULL DEFAULT '', remote_account TEXT NOT NULL DEFAULT '', remote_sha1 TEXT NOT NULL DEFAULT '', remote_dedup TEXT NOT NULL DEFAULT '', remote_size INTEGER NOT NULL DEFAULT 0, durable INTEGER NOT NULL DEFAULT 0);
  INSERT OR IGNORE INTO entries(id,parent,name,dir,mtime) VALUES(1,NULL,'',1,0);
  CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY,email TEXT NOT NULL,android_id TEXT NOT NULL,master_token TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -178,8 +177,17 @@ func Initialize(ctx context.Context, db *sql.DB) error {
 			job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
 			expected_length INTEGER NOT NULL CHECK(expected_length >= 0), bucket_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
 			expires INTEGER NOT NULL);
-		PRAGMA user_version=4;`); err != nil {
+		PRAGMA user_version=5;`); err != nil {
 		return err
+	}
+	var hasDurable int
+	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('jobs') WHERE name='durable'").Scan(&hasDurable); err != nil {
+		return err
+	}
+	if hasDurable == 0 {
+		if _, err = tx.ExecContext(ctx, "ALTER TABLE jobs ADD COLUMN durable INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

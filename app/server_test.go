@@ -45,8 +45,10 @@ func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
 			"/":       {entry: core.Entry{ID: 1, Path: "/", IsDir: true}},
 			"/bucket": {entry: core.Entry{ID: 2, Path: "/bucket", Name: "bucket", IsDir: true}},
 		}, nextID: 3},
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+		published: make(chan struct{}),
+		pending:   map[string]smokeFile{},
 	}
 	server, err := newTestServer(t, Config{DataDir: t.TempDir(), MaxFileSize: 64}, filesystem, smokeAccounts{}, nil)
 	if err != nil {
@@ -61,7 +63,7 @@ func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
 		server.davHandler().ServeHTTP(response, request)
 		close(completed)
 	}()
-	defer close(filesystem.release)
+	defer filesystem.unblock()
 	select {
 	case <-filesystem.entered:
 	case <-time.After(2 * time.Second):
@@ -72,8 +74,44 @@ func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 		t.Fatal("DAV PUT response did not return after queueing")
 	}
-	if response.Code != http.StatusCreated || response.Header().Get("Upload-Job") != "/api/uploads/upload-test" || response.Header().Get("ETag") != "" {
+	etag := response.Header().Get("ETag")
+	if response.Code != http.StatusCreated || response.Header().Get("Upload-Job") != "/api/uploads/upload-test" || etag == "" {
 		t.Fatalf("DAV PUT response: status=%d headers=%v", response.Code, response.Header())
+	}
+
+	do := func(method, target string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(method, target, bytes.NewReader(body))
+		r.SetBasicAuth("admin", "test-password")
+		if method == "PROPFIND" {
+			r.Header.Set("Depth", "0")
+		}
+		server.davHandler().ServeHTTP(w, r)
+		return w
+	}
+	head := do(http.MethodHead, "/dav/bucket/file", nil)
+	if head.Code != http.StatusOK || head.Header().Get("ETag") != etag || head.Header().Get("Content-Length") != "4" {
+		t.Fatalf("pending HEAD: status=%d headers=%v", head.Code, head.Header())
+	}
+	propfind := do("PROPFIND", "/dav/bucket/file", nil)
+	if propfind.Code != 207 || !strings.Contains(propfind.Body.String(), "/dav/bucket/file") || !strings.Contains(propfind.Body.String(), etag) {
+		t.Fatalf("pending PROPFIND: status=%d body=%s", propfind.Code, propfind.Body.String())
+	}
+	get := do(http.MethodGet, "/dav/bucket/file", nil)
+	if get.Code != http.StatusOK || get.Body.String() != "data" || get.Header().Get("ETag") != etag {
+		t.Fatalf("pending GET: status=%d headers=%v body=%q", get.Code, get.Header(), get.Body.String())
+	}
+
+	filesystem.unblock()
+	select {
+	case <-filesystem.published:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued file was not published")
+	}
+	published := do(http.MethodHead, "/dav/bucket/file", nil)
+	if published.Code != http.StatusOK || published.Header().Get("ETag") != etag {
+		t.Fatalf("published HEAD changed queued validator: status=%d headers=%v", published.Code, published.Header())
 	}
 }
 
@@ -2155,17 +2193,73 @@ func (w *smokeWrite) Commit(ctx context.Context) (core.Entry, error) {
 	if (w.opts.IfNoneMatch && exists) || (w.opts.ExpectedID != nil && (!exists || old.entry.ID != *w.opts.ExpectedID || old.entry.Version != *w.opts.ExpectedVersion)) {
 		return core.Entry{}, core.ErrPrecondition
 	}
-	entry := core.Entry{ID: w.fs.nextID, Path: w.path, Name: path.Base(w.path), Size: int64(w.Len()), Version: 1, ModTime: time.Now(), ContentType: w.opts.ContentType}
-	w.fs.nextID++
+	id, version := w.fs.nextID, int64(1)
+	if exists {
+		id, version = old.entry.ID, old.entry.Version+1
+	} else {
+		w.fs.nextID++
+	}
+	entry := core.Entry{ID: id, Path: w.path, Name: path.Base(w.path), Size: int64(w.Len()), Version: version, ModTime: time.Now(), ContentType: w.opts.ContentType}
 	w.fs.files[w.path] = smokeFile{entry: entry, data: bytes.Clone(w.Bytes())}
 	return entry, nil
 }
 
 type queuedSmokeFS struct {
 	*smokeFS
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
+	entered      chan struct{}
+	release      chan struct{}
+	published    chan struct{}
+	pending      map[string]smokeFile
+	once         sync.Once
+	releaseOnce  sync.Once
+	publishedOnce sync.Once
+}
+
+func (f *queuedSmokeFS) unblock() { f.releaseOnce.Do(func() { close(f.release) }) }
+
+func (f *queuedSmokeFS) Stat(_ context.Context, p string) (core.Entry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if value, ok := f.pending[p]; ok {
+		return value.entry, nil
+	}
+	if value, ok := f.files[p]; ok {
+		return value.entry, nil
+	}
+	return core.Entry{}, core.ErrNotFound
+}
+
+func (f *queuedSmokeFS) ReadDir(ctx context.Context, p string) ([]core.Entry, error) {
+	entries, err := f.smokeFS.ReadDir(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	byPath := make(map[string]core.Entry, len(entries))
+	for _, entry := range entries {
+		byPath[entry.Path] = entry
+	}
+	f.mu.Lock()
+	for _, value := range f.pending {
+		if path.Dir(value.entry.Path) == p {
+			byPath[value.entry.Path] = value.entry
+		}
+	}
+	f.mu.Unlock()
+	entries = entries[:0]
+	for _, entry := range byPath {
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+func (f *queuedSmokeFS) Open(ctx context.Context, p string) (io.ReadSeekCloser, core.Entry, error) {
+	f.mu.Lock()
+	value, ok := f.pending[p]
+	f.mu.Unlock()
+	if ok {
+		return smokeReader{bytes.NewReader(value.data)}, value.entry, nil
+	}
+	return f.smokeFS.Open(ctx, p)
 }
 
 func (f *queuedSmokeFS) BeginWrite(ctx context.Context, p string, opts core.WriteOptions) (core.WriteSession, error) {
@@ -2194,7 +2288,27 @@ func (w *queuedSmokeWrite) Commit(ctx context.Context) (core.Entry, error) {
 func (w *queuedSmokeWrite) CommitAsync(context.Context) (core.Entry, string, error) {
 	w.owner.once.Do(func() { close(w.owner.entered) })
 	base := w.WriteSession.(*smokeWrite)
-	return core.Entry{Path: base.path, Name: path.Base(base.path), Size: int64(base.Len()), ModTime: time.Now(), ContentType: base.opts.ContentType}, "upload-test", nil
+	w.owner.mu.Lock()
+	old, exists := w.owner.files[base.path]
+	id, version := w.owner.nextID, int64(1)
+	if exists {
+		id, version = old.entry.ID, old.entry.Version+1
+	} else {
+		w.owner.nextID++
+	}
+	entry := core.Entry{ID: id, Path: base.path, Name: path.Base(base.path), Size: int64(base.Len()), Version: version, ModTime: time.Now(), ContentType: base.opts.ContentType}
+	w.owner.pending[base.path] = smokeFile{entry: entry, data: bytes.Clone(base.Bytes())}
+	w.owner.mu.Unlock()
+	go func() {
+		<-w.owner.release
+		if _, err := base.Commit(context.Background()); err == nil {
+			w.owner.mu.Lock()
+			delete(w.owner.pending, base.path)
+			w.owner.mu.Unlock()
+		}
+		w.owner.publishedOnce.Do(func() { close(w.owner.published) })
+	}()
+	return entry, "upload-test", nil
 }
 
 type durableQueuedSmokeFS struct{ *queuedSmokeFS }

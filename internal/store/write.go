@@ -19,18 +19,19 @@ import (
 
 type writeSession struct {
 	// mu serializes this receiver and its Commit/Abort, not the whole Store.
-	mu       sync.Mutex
-	s        *Store
-	id, p    string
-	bucketID int64
-	f        *os.File
-	opts     core.WriteOptions
-	count    int64
-	done     bool
-	result   core.Entry
-	ctx      context.Context
-	cancel   context.CancelFunc
+	mu        sync.Mutex
+	s         *Store
+	id, p     string
+	bucketID  int64
+	f         *os.File
+	opts      core.WriteOptions
+	count     int64
+	done      bool
+	result    core.Entry
+	ctx       context.Context
+	cancel    context.CancelFunc
 	resumable bool
+	durable   bool
 }
 
 func newID() (string, error) {
@@ -144,6 +145,9 @@ func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions
 		opts.ExpectedVersion = &v
 	}
 	jobSQL := `INSERT INTO jobs(id,kind,path,state,created,updated,spool,album,account,expected_id,expected_version,content_type,mtime) VALUES(?,'write',?,'receiving',?,?,?,?,?,?,?,?,?)`
+	if durable {
+		jobSQL = `INSERT INTO jobs(id,kind,path,state,created,updated,spool,album,account,expected_id,expected_version,content_type,mtime,durable) VALUES(?,'write',?,'receiving',?,?,?,?,?,?,?,?,?,1)`
+	}
 	if resumable {
 		tx, txErr := s.db.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -168,7 +172,7 @@ func (s *Store) beginWrite(ctx context.Context, p string, opts core.WriteOptions
 		return nil, e
 	}
 	c, cancel := context.WithCancel(sessionBase)
-	w := &writeSession{s: s, id: id, p: p, bucketID: bucket.ID, f: f, opts: opts, ctx: c, cancel: cancel, resumable: resumable}
+	w := &writeSession{s: s, id: id, p: p, bucketID: bucket.ID, f: f, opts: opts, ctx: c, cancel: cancel, resumable: resumable, durable: durable}
 	s.stateMu.Lock()
 	if e = ctx.Err(); e != nil || s.closed {
 		s.stateMu.Unlock()
@@ -326,6 +330,8 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 		return core.Entry{}, "", e
 	}
 
+	var queuedEntryID, queuedVersion int64
+	var queuedModTime time.Time
 	tx, e := s.db.BeginTx(c, nil)
 	if e == nil {
 		defer tx.Rollback()
@@ -333,14 +339,13 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 		if err != nil {
 			e = err
 		} else {
-			// A queued manifest is deliberately small. The worker snapshots the
-			// current policy and creates the real part plan after this receipt commits.
+			queuedModTime = time.Unix(0, j.mtime)
 			placeholder := core.PartsManifest{
-				Version: 1,
+				Version:     1,
 				LogicalSize: w.count,
-				Policy: core.UploadPolicy{Format: "bmp", PartSize: max(int64(1), w.count)},
+				Policy:      core.UploadPolicy{Format: "bmp", PartSize: max(int64(1), w.count)},
 				Parts: []core.ObjectPart{{
-					Plan: core.PartPlan{Index: 0, Offset: 0, Length: w.count, Kind: "bmp", Budget: max(int64(1), w.count)},
+					Plan:        core.PartPlan{Index: 0, Offset: 0, Length: w.count, Kind: "bmp", Budget: max(int64(1), w.count)},
 					UploadState: "queued",
 				}},
 				Pending: true,
@@ -356,6 +361,29 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 					oid, idErr := res.LastInsertId()
 					if idErr != nil {
 						e = idErr
+					} else if asynchronous && w.durable {
+						queuedEntryID = j.expectedID
+						queuedVersion = j.expectedVersion + 1
+						if j.expectedID == 0 {
+							parent, parentErr := lookup(c, tx, path.Dir(w.p))
+							if parentErr != nil || !parent.IsDir {
+								e = core.ErrConflict
+							} else {
+								entryResult, entryErr := tx.ExecContext(c, `INSERT INTO entries(parent,name,dir,object,size,mtime,version,content_type) VALUES(?,?,0,?,?,?,1,?)`, parent.ID, path.Base(w.p), oid, w.count, j.mtime, j.ct)
+								if entryErr != nil {
+									e = entryErr
+								} else {
+									queuedEntryID, e = entryResult.LastInsertId()
+									queuedVersion = 1
+									if e == nil {
+										e = touchAncestors(c, tx, parent.ID)
+									}
+								}
+							}
+						}
+						if e == nil {
+							_, e = tx.ExecContext(c, "UPDATE jobs SET object=?,state='sealed',length=?,updated=?,durable=1 WHERE id=? AND state='receiving'", oid, w.count, time.Now().UnixNano(), w.id)
+						}
 					} else {
 						_, e = tx.ExecContext(c, "UPDATE jobs SET object=?,state='sealed',length=?,updated=? WHERE id=? AND state='receiving'", oid, w.count, time.Now().UnixNano(), w.id)
 					}
@@ -381,6 +409,11 @@ func (w *writeSession) commit(ctx context.Context, asynchronous bool) (core.Entr
 		entry := core.Entry{Path: w.p, Name: path.Base(w.p), Size: w.count, ModTime: time.Now(), ContentType: w.opts.ContentType}
 		if w.opts.ModTime != nil {
 			entry.ModTime = *w.opts.ModTime
+		}
+		if w.durable {
+			entry.ID = queuedEntryID
+			entry.Version = queuedVersion
+			entry.ModTime = queuedModTime
 		}
 		s.signalWork()
 		return entry, w.id, nil

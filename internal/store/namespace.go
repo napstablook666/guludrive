@@ -4,11 +4,46 @@ import (
 	"context"
 	"errors"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
 	"guludrive/core"
 )
+func (s *Store) pendingWriteEntries(ctx context.Context, parent string) ([]core.Entry, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT path FROM jobs WHERE kind='write' AND durable=1 AND state IN ('sealed','uploading','uploaded','attaching','attached') ORDER BY path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if path.Dir(p) == parent {
+			paths = append(paths, p)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	entries := make([]core.Entry, 0, len(paths))
+	for _, p := range paths {
+		entry, _, pending, err := s.pendingWriteEntry(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		if pending {
+			entries = append(entries, entry)
+		}
+	}
+	return entries, nil
+}
 
 func (s *Store) Stat(ctx context.Context, p string) (core.Entry, error) {
 	p, e := core.NormalizePath(p)
@@ -20,6 +55,11 @@ func (s *Store) Stat(ctx context.Context, p string) (core.Entry, error) {
 		return core.Entry{}, e
 	}
 	defer done()
+	if entry, _, pending, e := s.pendingWriteEntry(ctx, p); e != nil {
+		return core.Entry{}, e
+	} else if pending {
+		return entry, nil
+	}
 	n, e := lookup(ctx, s.db, p)
 	if e != nil || n.IsDir || !n.object.Valid {
 		return n.Entry, e
@@ -42,7 +82,30 @@ func (s *Store) ReadDir(ctx context.Context, p string) ([]core.Entry, error) {
 		return nil, e
 	}
 	defer done()
-	return s.children(ctx, p)
+	entries, e := s.children(ctx, p)
+	if e != nil {
+		return nil, e
+	}
+	pending, e := s.pendingWriteEntries(ctx, p)
+	if e != nil {
+		return nil, e
+	}
+	indexes := make(map[string]int, len(entries))
+	for i, entry := range entries {
+		indexes[entry.Path] = i
+	}
+	for _, entry := range pending {
+		if i, ok := indexes[entry.Path]; ok {
+			entries[i] = entry
+		} else {
+			indexes[entry.Path] = len(entries)
+			entries = append(entries, entry)
+		}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name < entries[j].Name
+	})
+	}
+	return entries, nil
 }
 
 func (s *Store) ListBuckets(ctx context.Context) ([]core.Bucket, error) {

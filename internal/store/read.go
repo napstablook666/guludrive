@@ -2,11 +2,15 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"guludrive/core"
 )
@@ -219,6 +223,73 @@ func (s *Store) pinRead(ctx context.Context, p string) (node, objectRecord, erro
 	return n, o, nil
 }
 
+func (s *Store) pendingWriteEntry(ctx context.Context, p string) (core.Entry, string, bool, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM jobs WHERE kind='write' AND path=? AND durable=1 AND state IN ('sealed','uploading','uploaded','attaching','attached') ORDER BY created DESC,id DESC LIMIT 1`, p).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Entry{}, "", false, nil
+	}
+	if err != nil {
+		return core.Entry{}, "", false, err
+	}
+	j, err := s.intent(ctx, id)
+	if err != nil {
+		return core.Entry{}, "", false, err
+	}
+	switch j.state {
+	case "sealed", "uploading", "uploaded", "attaching", "attached":
+	default:
+		return core.Entry{}, "", false, nil
+	}
+	expectedSpool := filepath.Join(s.cfg.DataDir, "temp", id+".raw")
+	if j.spool != expectedSpool {
+		return core.Entry{}, "", false, core.ErrInvalid
+	}
+	info, err := os.Lstat(j.spool)
+	if errors.Is(err, os.ErrNotExist) {
+		current, currentErr := s.intent(ctx, id)
+		if currentErr == nil {
+			switch current.state {
+			case "sealed", "uploading", "uploaded", "attaching", "attached":
+			default:
+				return core.Entry{}, "", false, nil
+			}
+		}
+		return core.Entry{}, "", false, core.ErrInvalid
+	}
+	if err != nil {
+		return core.Entry{}, "", false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != j.carrier.PayloadSize {
+		return core.Entry{}, "", false, core.ErrInvalid
+	}
+	n, err := lookup(ctx, s.db, p)
+	if errors.Is(err, core.ErrNotFound) {
+		return core.Entry{}, "", false, nil
+	}
+	if err != nil {
+		return core.Entry{}, "", false, err
+	}
+	if !j.object.Valid {
+		return core.Entry{}, "", false, nil
+	}
+	if j.expectedID == 0 {
+		if !n.object.Valid || n.object.Int64 != j.object.Int64 {
+			return core.Entry{}, "", false, nil
+		}
+	} else if n.ID != j.expectedID || n.Version != j.expectedVersion {
+		return core.Entry{}, "", false, nil
+	}
+	entry := n.Entry
+	entry.Size = j.carrier.PayloadSize
+	entry.ModTime = time.Unix(0, j.mtime)
+	entry.ContentType = j.ct
+	if j.expectedID != 0 {
+		entry.Version = j.expectedVersion + 1
+	}
+	return entry, j.spool, true, nil
+}
+
 func (s *Store) Open(ctx context.Context, p string) (io.ReadSeekCloser, core.Entry, error) {
 	p, e := core.NormalizePath(p)
 	if e != nil {
@@ -229,6 +300,24 @@ func (s *Store) Open(ctx context.Context, p string) (io.ReadSeekCloser, core.Ent
 		return nil, core.Entry{}, e
 	}
 	defer done()
+	pendingEntry, spool, pending, e := s.pendingWriteEntry(opCtx, p)
+	if e != nil {
+		return nil, core.Entry{}, e
+	}
+	if pending {
+		file, openErr := os.Open(spool)
+		if openErr == nil {
+			info, statErr := file.Stat()
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() != pendingEntry.Size {
+				file.Close()
+				return nil, core.Entry{}, core.ErrInvalid
+			}
+			return file, pendingEntry, nil
+		}
+		if !errors.Is(openErr, os.ErrNotExist) {
+			return nil, core.Entry{}, openErr
+		}
+	}
 	n, o, e := s.pinRead(opCtx, p)
 	if e != nil {
 		return nil, core.Entry{}, e

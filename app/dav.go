@@ -329,9 +329,6 @@ func (d davFS) Create(ctx context.Context, name string, body io.ReadCloser, opts
 		return nil, false, davError(err)
 	}
 	info := davInfo(entry)
-	if meta != nil && meta.jobID != "" {
-		info.ETag = ""
-	}
 	return info, created, nil
 }
 
