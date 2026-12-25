@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"io/fs"
 	"math"
@@ -95,7 +96,8 @@ func TestDAVPutReturnsQueuedJobBeforePublication(t *testing.T) {
 		t.Fatalf("pending HEAD: status=%d headers=%v", head.Code, head.Header())
 	}
 	propfind := do("PROPFIND", "/dav/bucket/file", nil)
-	if propfind.Code != 207 || !strings.Contains(propfind.Body.String(), "/dav/bucket/file") || !strings.Contains(propfind.Body.String(), etag) {
+	propfindBody := html.UnescapeString(propfind.Body.String())
+	if propfind.Code != 207 || !strings.Contains(propfindBody, "/dav/bucket/file") || !strings.Contains(propfindBody, etag) {
 		t.Fatalf("pending PROPFIND: status=%d body=%s", propfind.Code, propfind.Body.String())
 	}
 	get := do(http.MethodGet, "/dav/bucket/file", nil)
@@ -2297,6 +2299,9 @@ func (w *queuedSmokeWrite) CommitAsync(context.Context) (core.Entry, string, err
 		w.owner.nextID++
 	}
 	entry := core.Entry{ID: id, Path: base.path, Name: path.Base(base.path), Size: int64(base.Len()), Version: version, ModTime: time.Now(), ContentType: base.opts.ContentType}
+	if w.owner.pending == nil {
+		w.owner.pending = make(map[string]smokeFile)
+	}
 	w.owner.pending[base.path] = smokeFile{entry: entry, data: bytes.Clone(base.Bytes())}
 	w.owner.mu.Unlock()
 	go func() {

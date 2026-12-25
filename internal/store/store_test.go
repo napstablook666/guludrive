@@ -505,9 +505,9 @@ func TestCommitAsyncReturnsBeforeBackendPublication(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("background worker did not start backend publication")
 	}
-	pending, err := s.Stat(context.Background(), "/bucket/queued.bin")
-	if err != nil || pending.Size != int64(len("durable payload")) || pending.ETag() == "" {
-		t.Fatalf("unpublished upload is not visible: entry=%+v err=%v", pending, err)
+	_, err = s.Stat(context.Background(), "/bucket/queued.bin")
+	if !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("unpublished non-durable write became visible: err=%v", err)
 	}
 	unblock()
 	waitForUploadState(t, s, id, "published")
@@ -607,7 +607,7 @@ func TestWorkerDoesNotRetryUncertainMutation(t *testing.T) {
 		return core.ErrUncertain
 	}
 	backend.mu.Unlock()
-	w := writer(t, s, "/bucket/uncertain-once.bin", "uncertain payload")
+	w := writer(t, s, "/bucket/uncertain-once.bin", "oops")
 	_, id, err := w.(core.QueuedWriteSession).CommitAsync(context.Background())
 	if err != nil {
 		t.Fatal("queue uncertain upload", err)
