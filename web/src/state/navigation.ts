@@ -1,5 +1,5 @@
 import { reactive, ref } from 'vue'
-import { api } from '../api/client'
+import { api } from '../api/client.ts'
 import type { Entry } from '../api/models'
 
 type View = 'files' | 'accounts' | 'settings'

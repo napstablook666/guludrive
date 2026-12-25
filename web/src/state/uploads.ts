@@ -1,11 +1,11 @@
 import { computed, reactive, ref } from 'vue'
-import { api, ApiError } from '../api/client'
-import type { Entry } from '../api/models'
-import { uploadFile } from '../api/upload'
-import { joinPath, parentPath } from '../lib/paths'
-import { describeError } from './feedback'
-import { invalidateFolderTree } from './navigation'
-import { refreshBuckets } from './workspace'
+import { api, ApiError } from '../api/client.ts'
+import type { Entry } from '../api/models.ts'
+import { uploadFile } from '../api/upload.ts'
+import { joinPath, parentPath } from '../lib/paths.ts'
+import { describeError } from './feedback.ts'
+import { invalidateFolderTree } from './navigation.ts'
+import { refreshBuckets } from './workspace.ts'
 
 export interface UploadCandidate {
   file: File
@@ -35,8 +35,8 @@ export interface UploadItem {
 
 interface UploadJob {
   candidate: UploadCandidate
-  targetDir: string
-  relativePath: string
+  baseDir: string
+  subDir: string
 }
 
 export const uploadItems = reactive<UploadItem[]>([])
@@ -64,6 +64,7 @@ function ensureDirectoryOne(dir: string): Promise<void> {
     .createDirectory(dir)
     .then(() => {
       createdDirs.add(dir)
+      invalidateFolderTree(parentPath(dir))
     })
     .catch((err: unknown) => {
       if (err instanceof ApiError && err.status === 409) {
@@ -79,15 +80,15 @@ function ensureDirectoryOne(dir: string): Promise<void> {
   return task
 }
 
-async function ensureDirectory(dir: string): Promise<void> {
-  if (dir === '/' || createdDirs.has(dir)) return
-  const segments = dir.split('/').filter(Boolean)
-  let current = ''
-  for (const segment of segments) {
-    current += '/' + segment
+// The selected directory already exists. Only a folder upload can add children;
+// /api/directories rejects bucket paths such as /photos.
+async function ensureSubdirectories(baseDir: string, subDir: string): Promise<void> {
+  if (!subDir) return
+  let current = baseDir
+  for (const segment of subDir.split('/')) {
+    current = joinPath(current, segment)
     await ensureDirectoryOne(current)
   }
-  invalidateFolderTree(parentPath(dir))
 }
 
 export function enqueueUploads(candidates: UploadCandidate[], baseDir: string): void {
@@ -96,8 +97,7 @@ export function enqueueUploads(candidates: UploadCandidate[], baseDir: string): 
     const relativePath = file.webkitRelativePath || file.name
     const slash = relativePath.lastIndexOf('/')
     const subDir = slash >= 0 ? relativePath.slice(0, slash) : ''
-    const targetDir = subDir ? joinPath(baseDir, subDir) : baseDir
-    const path = joinPath(targetDir, file.name)
+    const path = joinPath(baseDir, relativePath)
     const id = String(Date.now()) + '-' + nextId++
     uploadItems.unshift({
       id,
@@ -108,7 +108,7 @@ export function enqueueUploads(candidates: UploadCandidate[], baseDir: string): 
       percent: 0,
       state: 'queued',
     })
-    jobs.set(id, { candidate, targetDir, relativePath })
+    jobs.set(id, { candidate, baseDir, subDir })
     pendingIds.push(id)
   }
   pump()
@@ -134,7 +134,7 @@ export function retryUpload(id: string): void {
   const job = jobs.get(id)
   if (!item || !job || item.state === 'queued' || item.state === 'uploading' || item.state === 'publishing')
     return
-  createdDirs.delete(job.targetDir)
+  createdDirs.delete(parentPath(item.path))
   item.state = 'queued'
   item.error = undefined
   item.loaded = 0
@@ -165,7 +165,7 @@ async function runOne(id: string): Promise<void> {
   controllers.set(id, controller)
   try {
     item.error = undefined
-    await ensureDirectory(job.targetDir)
+    await ensureSubdirectories(job.baseDir, job.subDir)
     if (controller.signal.aborted || (item.state as UploadState) === 'cancelled') {
       item.state = 'cancelled'
       return
@@ -187,7 +187,7 @@ async function runOne(id: string): Promise<void> {
     item.percent = 100
     item.loaded = item.size
     item.state = 'uploaded'
-    invalidateFolderTree(job.targetDir)
+    invalidateFolderTree(parentPath(item.path))
     uploadRevision.value++
   } catch (err) {
     if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
@@ -223,6 +223,7 @@ async function drain(): Promise<void> {
       if (active.size > 0) await Promise.race(active)
     }
   } finally {
+    createdDirs.clear()
     draining = false
     uploadsRunning.value = false
     // A completely finished queue refreshes bucket stats once.

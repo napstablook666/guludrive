@@ -34,10 +34,11 @@ jobs:
         run: npm --prefix web run check:source
       - name: Fetch licensed Web fonts
         run: bash scripts/fetch-fonts.sh
-      - name: Typecheck and build Web assets
+      - name: Test, typecheck and build Web assets
         run: |
           cd web
           npm ci
+          npm test
           npm run build
       - name: Canonical Go and Worker checks (make check)
         run: make check
